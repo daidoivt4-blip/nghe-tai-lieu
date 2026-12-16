@@ -306,8 +306,9 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", p
         # 1) Edge (miễn phí)
         if _edge_breaker.available():
             edge_tries = attempts
-        elif not allow_fallback:  # xuất MP3: kiên nhẫn chờ Edge nếu không có Azure
-            edge_tries = 0 if AZURE_KEY else attempts
+        elif not allow_fallback:
+            # xuất MP3 (attempts lớn): kiên nhẫn chờ Edge; nghe trực tiếp: chỉ thử nhanh 1 lần
+            edge_tries = 0 if AZURE_KEY else (attempts if attempts > 3 else 1)
         else:
             edge_tries = 1 if _edge_breaker.probe() else 0
         for i in range(edge_tries):
