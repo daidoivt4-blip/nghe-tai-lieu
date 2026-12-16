@@ -231,6 +231,11 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
             progress(0.4 * pno / n, f"Đang đọc trang {pno + 1}/{n}...")
 
     # ---- Bước 2: OCR cho trang scan
+    # Chỉ nhận dạng chữ khi tài liệu THẬT SỰ là bản scan. Vài trang ảnh lẻ (bìa, ảnh minh hoạ) trong
+    # sách có chữ thật thì bỏ qua — OCR rất chậm trên máy chủ yếu mà không thêm nội dung đáng nghe.
+    total_chars = sum(size_counter.values())
+    if scanned_pages and len(scanned_pages) < max(3, n * 0.2) and total_chars > 2000:
+        scanned_pages = []
     ocr_blocks: dict[int, list[dict]] = {}
     if scanned_pages:
         if not _tesseract_available():
@@ -240,7 +245,8 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
                 )
         else:
             done = 0
-            workers = max(1, min(4, (os.cpu_count() or 2)))
+            progress(0.4, f"Đây là bản scan: đang nhận dạng chữ {len(scanned_pages)} trang (có thể mất khá lâu)...")
+            workers = max(1, int(os.environ.get("OCR_WORKERS", "2")))
             # render tuần tự (pymupdf không an toàn đa luồng), OCR song song theo lô để tiết kiệm RAM
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 for start in range(0, len(scanned_pages), workers * 2):
@@ -257,6 +263,7 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
                              f"Đang nhận dạng chữ trang scan {done}/{len(scanned_pages)}...")
 
     # ---- Bước 3: tìm header/footer lặp lại
+    progress(0.96, "Đang làm sạch và ghép đoạn văn...")
     body_size = size_counter.most_common(1)[0][0] if size_counter else 11
     edge_keys: Counter = Counter()
     for pblocks in pages:
@@ -362,8 +369,8 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
                     cur = ""
             if cur:
                 add_block(cur, "p", page=pno)
-        if pno % 20 == 0:
-            progress(0.95 + 0.05 * pno / n, "Đang ghép đoạn văn...")
+        if pno % 50 == 0:
+            progress(0.96 + 0.03 * pno / n, f"Đang ghép đoạn văn (trang {pno + 1}/{n})...")
 
     if not blocks:
         raise ExtractError("Không tìm thấy chữ nào trong file PDF.")

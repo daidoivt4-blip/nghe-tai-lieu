@@ -183,6 +183,7 @@ async def extract_file(file: UploadFile = File(...)):
     async def run():
         try:
             blocks = await asyncio.to_thread(extract, name, data, progress)
+            progress(0.99, "Đang chia câu và lưu vào thư viện...")
             doc = await asyncio.to_thread(build_document, blocks, title)
             if not doc["paragraphs"]:
                 raise ExtractError("Không tìm thấy nội dung chữ nào để đọc.")
