@@ -30,7 +30,7 @@ fp.mkdir(parents=True, exist_ok=True); dst.mkdir(parents=True, exist_ok=True); \
 files = ['text_encoder.onnx','duration_predictor.onnx','vector_estimator.onnx','codec_decoder.onnx','config.json','constants.npz']; \
 [hf_hub_download('pnnbao-ump/VieNeu-TTS-v3-Nano', f, local_dir=str(fp)) for f in files]; \
 [shutil.copy2(fp/f, dst/f) for f in ['config.json','constants.npz','duration_predictor.onnx','codec_decoder.onnx']]; \
-[quantize_dynamic(str(fp/f), str(dst/f), weight_type=QuantType.QUInt8) for f in ['text_encoder.onnx','vector_estimator.onnx']]; \
+[quantize_dynamic(str(fp/f), str(dst/f), weight_type=QuantType.QInt8) for f in ['text_encoder.onnx','vector_estimator.onnx']]; \
 txt = 'Xin chào các bạn, chúc một ngày học tập và làm việc thật hiệu quả.'; \
 w1 = Vieneu(mode='v3nano', onnx_dir=str(fp), threads=2).infer(txt, voice='Mỹ Duyên', steps=7, sway=-1.0, seed=42); \
 w2 = Vieneu(mode='v3nano', onnx_dir=str(dst), threads=2).infer(txt, voice='Mỹ Duyên', steps=7, sway=-1.0, seed=42); \
