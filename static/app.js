@@ -670,13 +670,14 @@ const P = {
     const k = this.key(i);
     const hit = this.cache.get(k);
     if (hit) return hit.promise;
-    const entry = { url: null, words: [], promise: null };
+    const entry = { words: [], parsed: null, ready: false, promise: null };
     const docId = Reader.meta?.id;
     entry.promise = (async () => {
       // 1) đã tải về máy -> phát ngay, không cần mạng
       const off = docId ? await Offline.get(docId, S.voice, i) : null;
       if (off && off.blob) {
-        entry.blob = off.blob; entry.words = off.words || []; entry.ready = true;
+        entry.parsed = MP3.clean(await off.blob.arrayBuffer());
+        entry.words = off.words || []; entry.ready = true;
         return entry;
       }
       let lastErr;
@@ -695,8 +696,9 @@ const P = {
             toast('Giọng Microsoft đang bận, tạm dùng giọng Google dự phòng cho vài câu', 4500);
           }
           const blob = await res.blob();
+          entry.parsed = MP3.clean(await blob.arrayBuffer());
           entry.words = parseWords(res);
-          entry.blob = blob; entry.ready = true;
+          entry.ready = true;
           return entry;
         } catch (e) {
           lastErr = e;
@@ -715,33 +717,40 @@ const P = {
     // dọn bộ nhớ đệm xa vị trí hiện tại
     for (const [k, v] of this.cache) {
       const idx = +k.split('|')[1];
-      if ((idx < i - 3 || idx > i + 80 || !k.startsWith(S.voice + '|')) && v.ready) this.cache.delete(k);
+      if ((idx < i - 3 || idx > i + 90 || !k.startsWith(S.voice + '|')) && v.ready) this.cache.delete(k);
     }
     if (this._pfRunning) return; // chỉ một luồng tải trước tại một thời điểm
     this._pfRunning = true;
     try {
-      // tải trước lần lượt ~25 câu (~6 phút) để luôn ghép sẵn đoạn âm thanh kế tiếp
-      for (let j = this.cur + 1; j <= Math.min(this.segs.length - 1, this.cur + 25); j++) {
-        if (!this.segs.length || isDevice()) break;
-        try { await this.fetchAudio(j); } catch (_) { break; }
+      // luôn quét từ this.cur hiện tại (nếu người dùng nhảy chương thì đổi hướng tải ngay)
+      while (this.playing && this.segs.length && !isDevice()) {
+        const base = this.cur;
+        const lim = Math.min(this.segs.length - 1, base + 30);
+        let next = -1;
+        for (let j = base + 1; j <= lim; j++) {
+          if (!this.cache.has(this.key(j))) { next = j; break; }
+        }
+        if (next < 0) break;
+        try {
+          const fast = Date.now() - (this.msDownAt || 0) < 5 * 60000;
+          if (fast && next + 1 <= lim && !this.cache.has(this.key(next + 1))) {
+            await Promise.all([this.fetchAudio(next), this.fetchAudio(next + 1)]);
+          } else {
+            await this.fetchAudio(next);
+          }
+        } catch (_) { break; }
       }
     } finally { this._pfRunning = false; }
   },
-  /** Đọc MP3 của một câu: bỏ thẻ ID3/Xing, tính thời lượng chính xác. */
-  parsed(e) {
-    if (!e.parsedP) e.parsedP = e.blob.arrayBuffer().then((buf) => MP3.clean(buf));
-    return e.parsedP;
-  },
-  /** Ghép câu i và các câu kế tiếp đã tải sẵn thành một đoạn âm thanh dài (tối đa ~4 phút).
-   *  iPhone chỉ phải "chuyển bài" vài phút một lần -> nghe liên tục khi khoá màn hình. */
-  async buildChunk(i) {
-    const first = await this.fetchAudio(i);
+  /** Ghép ĐỒNG BỘ câu i và các câu kế tiếp đã tải sẵn thành 1 đoạn âm thanh dài (tối đa ~5 phút).
+   *  Không dùng await -> gọi trực tiếp trong sự kiện ended để iPhone khoá màn hình không bao giờ ngắt. */
+  buildChunkSync(i) {
     const parts = [], meta = [], offsets = [], durs = [], words = [];
     let t = 0, j = i;
-    while (j < this.segs.length && j - i < 40) {
-      const e = j === i ? first : this.cache.get(this.key(j));
-      if (!e || !e.ready) break;
-      const p = await this.parsed(e);
+    while (j < this.segs.length && j - i < 45) {
+      const e = this.cache.get(this.key(j));
+      if (!e || !e.ready || !e.parsed) break;
+      const p = e.parsed;
       offsets.push(t); durs.push(p.dur); words.push(e.words || []);
       parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames }); t += p.dur;
       const gap = j + 1 < this.segs.length ? this.gapAfter(j) : 0;
@@ -750,10 +759,44 @@ const P = {
         parts.push(s.bytes); meta.push({ len: s.bytes.length, dur: s.dur, frames: s.frames }); t += s.dur;
       }
       j++;
-      if (t >= 240) break;
+      if (t >= 300) break;
     }
     parts.unshift(MP3.xing(meta));
     return { a: i, b: j - 1, url: URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' })), offsets, durs, words, total: t };
+  },
+  /** Phát ngay một đoạn đã ghép (đồng bộ 100%, không chờ Promise trước audio.play()). */
+  playChunkSync(chunk, seekTo = null) {
+    const my = this.token;
+    const old = this.chunk;
+    this.chunk = chunk;
+    const i = chunk.a;
+    this.cur = i;
+    this.loadedIdx = i;
+    this.words = chunk.words[0] || [];
+    audio.src = chunk.url;
+    if (old) setTimeout(() => URL.revokeObjectURL(old.url), 5000);
+    audio.defaultPlaybackRate = S.speed;
+    audio.playbackRate = S.speed;
+    if (seekTo !== null) {
+      const d0 = chunk.durs[0];
+      const target = seekTo < 0 ? Math.max(0, d0 + seekTo) : Math.min(seekTo, Math.max(0, d0 - 0.3));
+      const apply = () => { audio.currentTime = target; };
+      if (audio.readyState >= 1) apply(); else audio.addEventListener('loadedmetadata', apply, { once: true });
+    }
+    const p = audio.play();
+    if (p && p.catch) {
+      p.catch((e) => {
+        if (my !== this.token) return;
+        if (e.name === 'NotAllowedError') { this.pause(); toast('Bấm nút ▶ để bắt đầu nghe'); return; }
+        if (e.name !== 'AbortError') console.warn(e);
+      });
+    }
+    UI.setLoading(false);
+    UI.highlight(i);
+    if (!document.hidden) UI.wordify(i);
+    Reader.savePos();
+    UI.mediaSession();
+    this.prefetch(i);
   },
   /** Câu đang phát trong đoạn dài, theo thời gian hiện tại. */
   chunkIndexAt(t) {
@@ -777,7 +820,7 @@ const P = {
     const prev = this.cur;
     if (!skipDone && this.playing && seg === prev + 1 && prev >= c.a && this.onSegmentDone(prev)) return;
     this.cur = seg; this.loadedIdx = seg; this.words = c.words[seg - c.a];
-    UI.highlight(seg); UI.wordify(seg); Reader.savePos();
+    UI.highlight(seg); if (!document.hidden) UI.wordify(seg); Reader.savePos();
     if (this.playing) this.prefetch(seg);
   },
   /** Câu p vừa đọc xong. Trả về true nếu đã dừng / chuyển hướng phát. */
@@ -835,10 +878,17 @@ const P = {
       return;
     }
     UI.setLoading(true);
-    this.prefetch(i); // bắt đầu tải trước các câu sau ngay lập tức
-    let chunk;
     try {
-      chunk = await this.buildChunk(i);
+      await this.fetchAudio(i);
+      // Nếu câu đầu là tiêu đề ngắn (< 8 giây), gom thêm vài câu ngắn kế tiếp để đoạn đầu đủ dài, không bị khựng
+      let dur = 0, j = i;
+      while (j < this.segs.length && j - i < 5) {
+        const e = this.cache.get(this.key(j));
+        if (e && e.ready) { dur += e.parsed.dur; j++; }
+        else if (dur < 8 && seekTo === null) {
+          try { const ne = await this.fetchAudio(j); dur += ne.parsed.dur; j++; } catch (_) { break; }
+        } else break;
+      }
     } catch (e) {
       if (my !== this.token) return;
       UI.setLoading(false);
@@ -846,34 +896,8 @@ const P = {
       this.pause();
       return;
     }
-    if (my !== this.token || !this.playing) { URL.revokeObjectURL(chunk.url); return; }
-    const old = this.chunk;
-    this.chunk = chunk;
-    audio.src = chunk.url;
-    if (old) setTimeout(() => URL.revokeObjectURL(old.url), 5000);
-    this.loadedIdx = i;
-    this.words = chunk.words[0] || [];
-    UI.wordify(i);
-    audio.defaultPlaybackRate = S.speed;
-    audio.playbackRate = S.speed;
-    if (seekTo !== null) {
-      // tua sang câu khác: seekTo âm = tính từ cuối câu
-      const d0 = chunk.durs[0];
-      const target = seekTo < 0 ? Math.max(0, d0 + seekTo) : Math.min(seekTo, Math.max(0, d0 - 0.3));
-      const apply = () => { audio.currentTime = target; };
-      if (audio.readyState >= 1) apply(); else audio.addEventListener('loadedmetadata', apply, { once: true });
-    }
-    try {
-      await audio.play();
-    } catch (e) {
-      if (my !== this.token) return;
-      if (e.name === 'NotAllowedError') { this.pause(); toast('Bấm nút ▶ để bắt đầu nghe'); return; }
-      if (e.name !== 'AbortError') console.warn(e);
-    }
-    if (my !== this.token) return;
-    UI.setLoading(false);
-    this.prefetch(i);
-    UI.mediaSession();
+    if (my !== this.token || !this.playing) return;
+    this.playChunkSync(this.buildChunkSync(i), seekTo);
   },
 
   /* ---- giọng trên thiết bị ---- */
@@ -1023,12 +1047,21 @@ const P = {
   },
   onEnded() {
     if (!this.playing) return;
-    // giọng máy chủ: hết cả đoạn âm thanh dài -> xử lý câu cuối rồi nạp đoạn kế tiếp
+    // giọng máy chủ: hết cả đoạn âm thanh dài -> xử lý câu cuối rồi nạp ĐỒNG BỘ đoạn kế tiếp (không bị iOS chặn)
     if (!isDevice() && this.chunk) {
       const lastSeg = this.chunk.b;
       this.cur = lastSeg;
       if (this.onSegmentDone(lastSeg)) return;
-      if (lastSeg < this.segs.length - 1) { this.playAt(lastSeg + 1); return; }
+      const next = lastSeg + 1;
+      if (next < this.segs.length) {
+        if (this.cache.get(this.key(next))?.ready) {
+          ++this.token;
+          this.playChunkSync(this.buildChunkSync(next));
+        } else {
+          this.playAt(next);
+        }
+        return;
+      }
       this.pause();
       Reader.markFinished();
       toast('Đã đọc hết tài liệu 🎉');
@@ -1452,7 +1485,7 @@ seek.addEventListener('change', () => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { Reader.savePos(true); Sync.flush(true); return; }
   if (P.follow && UI.activeEl && !$('#view-reader').hidden) UI.scrollTo(UI.activeEl);
-  if (P.playing) UI.startKaraoke();
+  if (P.playing) { UI.wordify(P.cur); UI.startKaraoke(); P.prefetch(P.cur); }
   if (!$('#view-library').hidden) Sync.pull().then((ok) => ok && Library.render());
 });
 document.addEventListener('keydown', (e) => {
