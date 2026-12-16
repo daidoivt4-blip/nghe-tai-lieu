@@ -92,14 +92,18 @@ _stats = {"edge_ok": 0, "edge_fail": 0, "azure_ok": 0, "azure_fail": 0, "google"
 class _Breaker:
     """Cầu dao: Edge lỗi liên tiếp nhiều lần -> tạm bỏ qua một lúc để người nghe không phải chờ."""
 
-    def __init__(self, threshold: int = 4, cooldown: float = 120, probe_every: float = 30):
+    def __init__(self, threshold: int = 3, cooldown: float = 600, probe_every: float = 60):
         self.threshold, self.cooldown, self.probe_every = threshold, cooldown, probe_every
         self.streak = 0
         self.open_until = 0.0
         self.last_probe = 0.0
+        self.tripped = False  # đã từng bị chặn -> sau thời gian nghỉ chỉ thử 1 lần (nửa mở)
 
     def available(self) -> bool:
         return time.time() >= self.open_until
+
+    def half_open(self) -> bool:
+        return self.tripped and self.available()
 
     def probe(self) -> bool:
         """Đang tạm ngưng: cứ 30 giây cho thử 1 lần để biết dịch vụ đã trở lại chưa."""
@@ -112,13 +116,15 @@ class _Breaker:
     def ok(self) -> None:
         self.streak = 0
         self.open_until = 0.0
+        self.tripped = False
 
     def fail(self) -> None:
         self.streak += 1
-        if self.streak >= self.threshold:
+        if self.streak >= self.threshold or self.tripped:
             self.open_until = time.time() + self.cooldown
             self.streak = 0
-            log.warning("Edge TTS lỗi liên tiếp -> tạm ngưng %ds", self.cooldown)
+            self.tripped = True
+            log.warning("Edge TTS bị chặn -> tạm ngưng %ds, dùng giọng dự phòng", self.cooldown)
 
 
 _edge_breaker = _Breaker()
@@ -305,7 +311,8 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", p
     async with _sem:
         # 1) Edge (miễn phí)
         if _edge_breaker.available():
-            edge_tries = attempts
+            # đã từng bị chặn: chỉ thử 1 lần để không làm người nghe phải chờ
+            edge_tries = 1 if (_edge_breaker.half_open() and attempts <= 3) else attempts
         elif not allow_fallback:
             # xuất MP3 (attempts lớn): kiên nhẫn chờ Edge; nghe trực tiếp: chỉ thử nhanh 1 lần
             edge_tries = 0 if AZURE_KEY else (attempts if attempts > 3 else 1)

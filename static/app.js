@@ -32,7 +32,7 @@ function fmtDate(ts) {
 
 /* ------------------------------------------------------------- settings */
 const S = Object.assign(
-  { voice: '', speed: 1, theme: 'auto', fs: 19, mode: 'cont', preferMS: true, karaoke: true },
+  { voice: '', speed: 1, theme: 'auto', fs: 19, mode: 'cont', preferMS: true, karaoke: true, naturalPause: true },
   JSON.parse(localStorage.getItem('nt_settings') || '{}')
 );
 function saveSettings() { localStorage.setItem('nt_settings', JSON.stringify(S)); }
@@ -450,7 +450,7 @@ const Offline = {
     let content = await DB.get('contents', id);
     if (!content) content = await Reader.fetchContent(id);
     if (!meta || !content) return;
-    const segs = flattenSegs(content), voice = S.voice;
+    const segs = flattenSegs(content), voice = serverVoice();
     const job = this.job = { id, voice, done: 0, total: segs.length, cancelled: false };
     try { navigator.storage?.persist?.(); } catch (_) { /* */ }
     toast('Bắt đầu tải về. Bạn vẫn có thể nghe trong lúc tải.');
@@ -506,6 +506,48 @@ function parseWords(res) {
   try { return JSON.parse(res.headers.get('X-Words') || '[]'); } catch (_) { return []; }
 }
 
+/* ============================================================= GIỌNG TRÊN THIẾT BỊ (Web Speech API) */
+// Edge trên máy tính có sẵn giọng "Microsoft HoaiMy/NamMinh Online (Natural)" — tự nhiên, miễn phí.
+// Android: giọng tiếng Việt của Google; iPhone: giọng "Linh".
+const Device = {
+  voices: [],
+  ok: 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window,
+  load() {
+    if (!this.ok) return;
+    const vs = speechSynthesis.getVoices() || [];
+    const score = (v) => (/natural|online|neural|premium|enhanced/i.test(v.name) ? 0 : 1) + (/^vi/i.test(v.lang) ? 0 : 10);
+    const vi = vs.filter((v) => /^vi/i.test(v.lang));
+    const en = vs.filter((v) => /^en-(US|GB)/i.test(v.lang) && /natural|online/i.test(v.name)).slice(0, 4);
+    this.voices = [...vi, ...en].sort((a, b) => score(a) - score(b));
+  },
+  pretty(v) {
+    let n = v.name.replace(/^Microsoft\s+/i, '').replace(/\s*-\s*(Vietnamese|English).*$/i, '').replace(/\s+Online/i, '');
+    return n.trim();
+  },
+  list() {
+    return this.voices.map((v) => ({
+      id: 'dev:' + v.voiceURI, name: this.pretty(v), lang: /^vi/i.test(v.lang) ? 'vi' : 'en', group: 'device',
+      desc: (/natural|online|neural/i.test(v.name) ? 'Tự nhiên · ' : '') + (/^vi/i.test(v.lang) ? 'Tiếng Việt' : 'Tiếng Anh') + ' · có sẵn trên máy này',
+    }));
+  },
+  get(id) { return this.voices.find((v) => 'dev:' + v.voiceURI === id) || null; },
+};
+const isDevice = () => (S.voice || '').startsWith('dev:');
+const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+function allVoices() { return [...Device.list(), ...(CONFIG.voices || [])]; }
+/** Giọng máy chủ dùng khi cần tạo file âm thanh (tải về, xuất MP3). */
+function serverVoice() { return isDevice() ? CONFIG.default_voice : S.voice; }
+if (Device.ok) {
+  Device.load();
+  speechSynthesis.addEventListener?.('voiceschanged', () => { Device.load(); autoPickDeviceVoice(); UI.voiceLabel?.(); });
+}
+/** Lần đầu dùng trên máy tính có giọng Natural tiếng Việt -> tự chọn giọng đó (hay hơn giọng dự phòng). */
+function autoPickDeviceVoice() {
+  if (S.voiceChosen || IS_MOBILE || !Device.ok) return;
+  const v = Device.voices.find((x) => /^vi/i.test(x.lang) && /natural|online|neural/i.test(x.name));
+  if (v && S.voice !== 'dev:' + v.voiceURI) { S.voice = 'dev:' + v.voiceURI; saveSettings(); }
+}
+
 /* ============================================================= PLAYER */
 const audio = $('#audio');
 
@@ -532,6 +574,7 @@ const P = {
     this.clearCache();
     UI.unwordify(); UI.activeEl = null;
     this.segs = []; this.cum = []; this.chapters = []; this.cur = 0; this.loadedIdx = -1; this.words = [];
+    this.spoken = new Map(); this.paraKinds = [];
   },
   clearCache() {
     for (const v of this.cache.values()) if (v.url) URL.revokeObjectURL(v.url);
@@ -556,10 +599,15 @@ const P = {
       let lastErr;
       for (let a = 0; a < 3; a++) {
         try {
-          // lần đầu chỉ nhận giọng Microsoft (tự nhiên); nếu vẫn bận mới cho dùng giọng dự phòng
-          const fallback = !S.preferMS || a >= 1;
+          // lần đầu chỉ nhận giọng Microsoft (tự nhiên); nếu vẫn bận mới cho dùng giọng dự phòng.
+          // Nếu vừa phải dùng dự phòng (Microsoft đang chặn) thì 5 phút tới xin dự phòng luôn để đọc liền mạch.
+          const msDown = Date.now() - (this.msDownAt || 0) < 5 * 60000;
+          const fallback = !S.preferMS || msDown || a >= 1;
           const res = await API.req('/api/tts', { json: { text: this.segs[i].t, voice: S.voice, fallback } });
-          if (res.headers.get('X-Engine') === 'google' && !this._fbNotified) {
+          const engine = res.headers.get('X-Engine');
+          if (engine === 'google') this.msDownAt = Date.now();
+          else if (engine === 'edge' || engine === 'azure') this.msDownAt = 0;
+          if (engine === 'google' && !this._fbNotified) {
             this._fbNotified = true;
             toast('Giọng Microsoft đang bận, tạm dùng giọng Google dự phòng cho vài câu', 4500);
           }
@@ -570,7 +618,8 @@ const P = {
         } catch (e) {
           lastErr = e;
           if (/đăng nhập/i.test(e.message)) break;
-          await sleep(800 * (a + 1));
+          if (a === 0) this.msDownAt = Date.now(); // Microsoft từ chối -> thử ngay giọng dự phòng
+          else await sleep(800 * a);
         }
       }
       this.cache.delete(k);
@@ -589,7 +638,7 @@ const P = {
     }
     // tải trước lần lượt từng câu (không dồn dập) để dịch vụ giọng đọc không từ chối
     const my = this.token;
-    for (let j = i + 1; j <= Math.min(this.segs.length - 1, i + 4); j++) {
+    for (let j = i + 1; j <= Math.min(this.segs.length - 1, i + 6); j++) {
       if (my !== this.token) return;
       try { await this.fetchAudio(j); } catch (_) { return; }
     }
@@ -608,7 +657,10 @@ const P = {
     UI.highlight(i);
     Reader.savePos();
     if (!this.playing) return;
+    if (isDevice()) return this.playDevice(i, my);
+    if (Device.ok && speechSynthesis.speaking) speechSynthesis.cancel();
     UI.setLoading(true);
+    this.prefetch(i); // bắt đầu tải trước các câu sau ngay lập tức
     let entry;
     try {
       entry = await this.fetchAudio(i);
@@ -647,13 +699,78 @@ const P = {
     UI.mediaSession();
   },
 
+  /* ---- giọng trên thiết bị ---- */
+  spoken: new Map(),
+  async spokenText(i) {
+    if (this.spoken.has(i)) return this.spoken.get(i);
+    const idx = [];
+    for (let j = i; j < Math.min(this.segs.length, i + 12); j++) if (!this.spoken.has(j)) idx.push(j);
+    try {
+      const r = await API.json('/api/speechtext', { json: { texts: idx.map((j) => this.segs[j].t), voice: Device.get(S.voice)?.lang || 'vi-VN' } });
+      idx.forEach((j, k) => this.spoken.set(j, r.texts[k] || this.segs[j].t));
+    } catch (_) { /* không có mạng: đọc nguyên văn */ }
+    return this.spoken.get(i) || this.segs[i].t;
+  },
+  async playDevice(i, my) {
+    const v = Device.get(S.voice);
+    if (!v) {
+      toast('Giọng trên thiết bị không còn, chuyển sang giọng máy chủ');
+      S.voice = CONFIG.default_voice; saveSettings(); UI.voiceLabel();
+      return this.playAt(i);
+    }
+    UI.setLoading(true);
+    audio.pause();
+    const text = await this.spokenText(i);
+    if (my !== this.token || !this.playing) return;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = v; u.lang = v.lang; u.rate = clamp(S.speed, 0.5, 2.5);
+    this.devFrac = 0; this.devLen = text.length || 1;
+    u.onstart = () => { if (my !== this.token) return; UI.setLoading(false); UI.wordify(i); UI.mediaSession(); };
+    u.onboundary = (e) => { if (my !== this.token) return; this.devFrac = (e.charIndex || 0) / this.devLen; };
+    u.onend = () => { if (my !== this.token) return; clearInterval(this._keep); this.loadedIdx = -1; this.onEnded(); };
+    u.onerror = (e) => {
+      if (my !== this.token || ['interrupted', 'canceled'].includes(e.error)) return;
+      clearInterval(this._keep); UI.setLoading(false);
+      toast('Giọng trên thiết bị bị lỗi (' + e.error + '), thử lại hoặc chọn giọng khác');
+      this.pause();
+    };
+    this.utter = u; // giữ tham chiếu (tránh trình duyệt tự huỷ giữa chừng)
+    this.loadedIdx = i; this.words = [];
+    speechSynthesis.speak(u);
+    // Chrome tự ngắt giọng Google sau ~15 giây -> "đánh thức" định kỳ
+    clearInterval(this._keep);
+    if (/google/i.test(v.name) && !v.localService) {
+      this._keep = setInterval(() => { if (speechSynthesis.speaking && !speechSynthesis.paused) { speechSynthesis.pause(); speechSynthesis.resume(); } }, 10000);
+    }
+    this.spokenText(Math.min(this.segs.length - 1, i + 6)); // chuẩn hoá trước các câu sắp đọc
+  },
+  /** Nghỉ tự nhiên giữa các câu (ms): sau tiêu đề lâu hơn, cuối đoạn vừa, giữa đoạn ngắn. */
+  gapAfter(i) {
+    if (!S.naturalPause) return 0;
+    const s = this.segs[i], n = this.segs[i + 1];
+    if (!s || !n) return 0;
+    const base = isDevice() ? 1 : 0.7; // file âm thanh máy chủ đã có sẵn khoảng lặng ở cuối
+    if (this.paraKinds[s.p] === 'h') return 750 * base;
+    if (this.paraKinds[n.p] === 'h') return 900 * base;
+    if (n.p !== s.p) return 420 * base;
+    return isDevice() ? 120 : 0;
+  },
+  /** Chuyển sang câu kế tiếp, có nghỉ tự nhiên (khi màn hình đang bật; tắt màn hình thì đọc liền để không bị ngắt). */
+  advance(to, gap) {
+    if (gap > 0 && document.visibilityState === 'visible') {
+      const my = this.token;
+      setTimeout(() => { if (my === this.token && this.playing) this.playAt(to); }, gap);
+    } else this.playAt(to);
+  },
+
   play() {
     if (!this.segs.length) return;
     this.unlock();
     if (this.cur >= this.segs.length - 1 && Reader.meta?.finished && this.loadedIdx === -1) this.cur = 0;
     this.playing = true;
     UI.setPlaying(true);
-    if (this.loadedIdx === this.cur && audio.src && audio.currentTime > 0 && !audio.ended) {
+    if (!isDevice() && this.loadedIdx === this.cur && audio.src && audio.currentTime > 0 && !audio.ended) {
       audio.playbackRate = S.speed;
       audio.play().catch(() => this.playAt(this.cur));
     } else {
@@ -665,6 +782,9 @@ const P = {
     this.playing = false;
     ++this.token;
     audio.pause();
+    if (Device.ok && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
+    clearInterval(this._keep);
+    if (isDevice()) this.loadedIdx = -1;
     UI.setPlaying(false); UI.setLoading(false);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
     Reader.savePos(true);
@@ -682,7 +802,7 @@ const P = {
   seek(delta) {
     if (!this.segs.length) return;
     const last = this.segs.length - 1;
-    const loaded = this.loadedIdx === this.cur && audio.src && audio.src !== SILENT_URL && isFinite(audio.duration);
+    const loaded = !isDevice() && this.loadedIdx === this.cur && audio.src && audio.src !== SILENT_URL && isFinite(audio.duration);
     if (!loaded) { this.jump(this.cur + (delta > 0 ? 1 : -1)); return; }
     const t = audio.currentTime + delta;
     this.follow = true;
@@ -718,7 +838,7 @@ const P = {
     return [ch[s].seg, e];
   },
   prev() {
-    if (this.playing && this.loadedIdx === this.cur && audio.currentTime > 2.5) { audio.currentTime = 0; return; }
+    if (!isDevice() && this.playing && this.loadedIdx === this.cur && audio.currentTime > 2.5) { audio.currentTime = 0; return; }
     if (this.cur > 0) this.jump(this.cur - 1);
   },
   onEnded() {
@@ -729,7 +849,7 @@ const P = {
       const kind = mode.replace(/^r/, '');
       const [a, b] = this.rangeOf(kind, this.cur);
       if (this.cur >= b) {
-        if (mode.startsWith('r')) { this.playAt(a); return; }
+        if (mode.startsWith('r')) { this.advance(a, S.naturalPause ? 1000 : 0); return; }
         const label = { para: 'đoạn', sect: 'mục', chap: 'phần' }[kind];
         if (b < this.segs.length - 1) { this.cur = b + 1; this.loadedIdx = -1; UI.highlight(this.cur); }
         this.pause();
@@ -737,7 +857,7 @@ const P = {
         return;
       }
     }
-    if (this.cur < this.segs.length - 1) this.playAt(this.cur + 1);
+    if (this.cur < this.segs.length - 1) this.advance(this.cur + 1, this.gapAfter(this.cur));
     else {
       this.pause();
       Reader.markFinished();
@@ -884,6 +1004,11 @@ const UI = {
     this._raf = requestAnimationFrame(tick);
   },
   karaokeStep() {
+    if (isDevice()) {
+      if (this.wordSeg !== P.cur || !P.segs[P.cur]) return;
+      this.markWord((P.devFrac || 0) * P.segs[P.cur].t.length);
+      return;
+    }
     if (P.loadedIdx !== P.cur || this.wordSeg !== P.cur || !isFinite(audio.duration) || audio.duration <= 0) return;
     const t = audio.currentTime * 1000, W = P.words;
     let frac;
@@ -893,7 +1018,11 @@ const UI = {
       if (k < 0) frac = 0;
       else { const w = W[k]; frac = t <= w[1] ? w[2] + (w[3] - w[2]) * (t - w[0]) / Math.max(1, w[1] - w[0]) : w[3]; }
     } else frac = audio.currentTime / audio.duration;
-    const p = frac * P.segs[P.cur].t.length, pos = this.wordPos;
+    this.markWord(frac * P.segs[P.cur].t.length);
+  },
+  markWord(p) {
+    const pos = this.wordPos;
+    if (!pos || !pos.length) return;
     let lo = 0, hi = pos.length - 1, j = 0;
     while (lo <= hi) { const m = (lo + hi) >> 1; if (pos[m] <= p) { j = m; lo = m + 1; } else hi = m - 1; }
     const el = this.wordEls[j];
@@ -914,7 +1043,8 @@ const UI = {
     seek.style.setProperty('--p', pct + '%');
     // thời gian ước tính theo số ký tự, cộng phần đã phát của câu hiện tại
     let frac = 0;
-    if (P.loadedIdx === P.cur && isFinite(audio.duration) && audio.duration > 0 && audio.src !== SILENT_URL) {
+    if (isDevice()) frac = P.loadedIdx === P.cur ? clamp(P.devFrac || 0, 0, 1) : 0;
+    else if (P.loadedIdx === P.cur && isFinite(audio.duration) && audio.duration > 0 && audio.src !== SILENT_URL) {
       frac = clamp(audio.currentTime / audio.duration, 0, 1);
     }
     const doneChars = (P.cum[P.cur] || 0) + frac * (P.segs[P.cur]?.t.length || 0);
@@ -950,7 +1080,7 @@ const UI = {
   },
   speedLabel() { $('#btn-speed').textContent = `${S.speed}×`; },
   voiceLabel() {
-    const v = CONFIG.voices.find((x) => x.id === S.voice);
+    const v = allVoices().find((x) => x.id === S.voice);
     $('#voice-label').textContent = v ? v.name.split(' (')[0] : 'Giọng đọc';
   },
   modeLabel() {
@@ -1019,6 +1149,7 @@ const Reader = {
       p.s.forEach((t) => { cum.push(acc); acc += t.length + 1; segs.push({ t, p: pi }); });
     });
     P.segs = segs; P.cum = cum; P.total = acc;
+    P.paraKinds = content.paragraphs.map((p) => p.k);
     P.chapters = (content.chapters || []).map((c) => ({ title: c.title, seg: paraStart[c.p] ?? 0, l: c.l || 1 }))
       .filter((c, i, arr) => i === 0 || c.seg !== arr[i - 1].seg);
 
@@ -1171,13 +1302,14 @@ $('#btn-speed').onclick = () => {
 };
 
 const VOICE_GROUPS = {
-  ms: 'Microsoft — nhanh, ổn định',
+  device: 'Có sẵn trên máy này — miễn phí, tự nhiên (hợp nghe trên máy tính)',
+  ms: 'Máy chủ — nghe được khi khoá màn hình, tải về máy',
   vieneu: 'VieNeu — giọng Việt tự nhiên (nhiều giọng miền Bắc)',
   en: 'Dành cho tài liệu tiếng Anh',
 };
 function voiceOptionsHTML() {
   let html = '', group = null;
-  for (const v of CONFIG.voices) {
+  for (const v of allVoices()) {
     const g = v.group || (v.lang === 'vi' ? 'ms' : 'en');
     if (g !== group) { if (group !== null) html += '</div>'; html += `<div class="vgroup">${esc(VOICE_GROUPS[g] || '')}</div><div class="opt-list">`; group = g; }
     html += `<button class="opt ${v.id === S.voice ? 'sel' : ''}" data-v="${esc(v.id)}">
@@ -1190,8 +1322,15 @@ function voiceOptionsHTML() {
 let previewAudio;
 async function previewVoice(id) {
   try {
-    const v = CONFIG.voices.find((x) => x.id === id);
+    const v = allVoices().find((x) => x.id === id);
     const text = v.lang === 'vi' ? 'Xin chào, tôi sẽ đọc tài liệu cho bạn nghe với giọng đọc này.' : 'Hello, I will read your documents aloud with this voice.';
+    if (id.startsWith('dev:')) {
+      const dv = Device.get(id); if (!dv) return;
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text); u.voice = dv; u.lang = dv.lang;
+      speechSynthesis.speak(u);
+      return;
+    }
     toast('Đang tải giọng mẫu...', 1500);
     const res = await API.req('/api/tts', { json: { text, voice: id } });
     const url = URL.createObjectURL(await res.blob());
@@ -1205,11 +1344,13 @@ function bindVoicePicker(body, after) {
     if (pv) { e.stopPropagation(); P.pauseSilently(); previewVoice(pv.dataset.preview); return; }
     const b = e.target.closest('[data-v]'); if (!b) return;
     if (S.voice !== b.dataset.v) {
-      S.voice = b.dataset.v; saveSettings();
       const wasPlaying = P.playing;
-      P.clearCache();
-      if (wasPlaying) P.playAt(P.cur);
+      if (wasPlaying) P.pause();
+      S.voice = b.dataset.v; S.voiceChosen = true; saveSettings();
+      P.clearCache(); P.spoken = new Map();
+      if (wasPlaying) P.play();
       UI.voiceLabel();
+      if (isDevice() && IS_MOBILE) toast('Lưu ý: giọng trên thiết bị có thể dừng khi tắt màn hình điện thoại', 5000);
     }
     body.querySelectorAll('[data-v]').forEach((x) => x.classList.toggle('sel', x.dataset.v === S.voice));
     after && after();
@@ -1256,6 +1397,8 @@ $('#rd-more').onclick = () => {
       <button class="btn" data-fs="-1">A−</button><button class="btn" data-fs="1">A+</button></div></div>
     <div class="field"><label>Giao diện</label>${themeCtl()}</div>
     <button class="menu-item" id="m-view"><svg><use href="#i-disc"/></svg>${$('#rd-np').hidden ? 'Xem ảnh bìa (chế độ đang nghe)' : 'Xem văn bản'}</button>
+    <div class="field"><label>Ngắt nghỉ tự nhiên (sau tiêu đề, cuối đoạn)</label>
+      <div class="seg-ctl"><button data-np="1" class="${S.naturalPause ? 'sel' : ''}">Bật</button><button data-np="0" class="${S.naturalPause ? '' : 'sel'}">Tắt</button></div></div>
     <div class="field"><label>Tô sáng từng chữ khi đọc</label>
       <div class="seg-ctl"><button data-kar="1" class="${S.karaoke ? 'sel' : ''}">Bật</button><button data-kar="0" class="${S.karaoke ? '' : 'sel'}">Tắt</button></div></div>
     <div class="field"><label>Nghe không cần mạng</label>
@@ -1275,6 +1418,12 @@ $('#rd-more').onclick = () => {
   body.querySelector('#m-export').onclick = () => Exporter.open();
   body.querySelector('#m-view').onclick = () => { Sheet.close(); toggleNowPlaying(); };
   body.addEventListener('click', (e) => {
+    const np = e.target.closest('[data-np]');
+    if (np) {
+      S.naturalPause = np.dataset.np === '1'; saveSettings();
+      body.querySelectorAll('[data-np]').forEach((x) => x.classList.toggle('sel', x === np));
+      return;
+    }
     const k = e.target.closest('[data-kar]'); if (!k) return;
     S.karaoke = k.dataset.kar === '1'; saveSettings();
     body.querySelectorAll('[data-kar]').forEach((x) => x.classList.toggle('sel', x === k));
@@ -1345,7 +1494,7 @@ const Exporter = {
       if (buf) texts.push(buf);
       const title = o.k === 'chap' ? `${Reader.meta.title} - ${P.chapters[P.chapterAt(o.a)].title}` : Reader.meta.title;
       try {
-        const { job_id } = await API.json('/api/export', { json: { title, texts, voice: S.voice, rate: Math.round((S.speed - 1) * 100) } });
+        const { job_id } = await API.json('/api/export', { json: { title, texts, voice: serverVoice(), rate: Math.round((S.speed - 1) * 100) } });
         await pollJob(job_id, (j) => { bar.style.width = Math.round(j.progress * 100) + '%'; msg.textContent = j.message; });
         bar.style.width = '100%';
         const url = `/api/export/${job_id}/download?t=${encodeURIComponent(API.token)}`;
@@ -1406,7 +1555,8 @@ $('#lib-settings').onclick = async () => {
   } catch (e) {
     toast('Không kết nối được máy chủ. Kiểm tra mạng rồi tải lại trang.', 8000);
   }
-  if (!S.voice || !CONFIG.voices.some((v) => v.id === S.voice)) { S.voice = CONFIG.default_voice; saveSettings(); }
+  if (!S.voice || (!S.voice.startsWith('dev:') && !CONFIG.voices.some((v) => v.id === S.voice))) { S.voice = CONFIG.default_voice; saveSettings(); }
+  autoPickDeviceVoice();
 
   if (CONFIG.password_required && !API.token) return showLogin();
   if (CONFIG.password_required) {

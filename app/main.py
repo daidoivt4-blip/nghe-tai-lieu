@@ -331,6 +331,20 @@ async def speak(body: TTSIn):
                              "Cache-Control": "private, max-age=86400"})
 
 
+class SpeechTextIn(BaseModel):
+    texts: list[str] = Field(..., max_length=50)
+    voice: str = "vi-VN-HoaiMyNeural"
+
+
+@app.post("/api/speechtext", dependencies=[Depends(require_auth)])
+async def speech_text(body: SpeechTextIn):
+    """Chuẩn hoá văn bản để giọng đọc trên thiết bị đọc đúng (viết tắt, số hiệu văn bản, ngày tháng...)."""
+    from .speechnorm import prepare
+
+    v = body.voice if body.voice.startswith(("vi", "en")) else "vi-VN"
+    return {"texts": [prepare(t[:3000], v) or t for t in body.texts]}
+
+
 # ----------------------------------------------------------------------------- export MP3
 class ExportIn(BaseModel):
     title: str = "tai-lieu"
