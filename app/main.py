@@ -202,6 +202,39 @@ async def extract_file(file: UploadFile = File(...)):
     return {"job_id": job["id"]}
 
 
+class UrlIn(BaseModel):
+    url: str = Field(..., max_length=2000)
+
+
+@app.post("/api/extract-url", dependencies=[Depends(require_auth)])
+async def extract_from_url(body: UrlIn):
+    from .extract import extract_url
+
+    job = _new_job("extract")
+
+    def progress(p: float, msg: str) -> None:
+        job["progress"] = round(min(0.99, max(0.0, p)), 3)
+        job["message"] = msg
+
+    async def run():
+        try:
+            title, blocks = await asyncio.to_thread(extract_url, body.url, progress)
+            doc = await asyncio.to_thread(build_document, blocks, title or "Bài viết từ web")
+            if not doc["paragraphs"]:
+                raise ExtractError("Không tìm thấy nội dung chữ trên trang này.")
+            meta = await asyncio.to_thread(_save_doc, doc, "trang-web.web")
+            job["result"] = {"meta": meta, "doc": doc}
+            job["status"], job["progress"], job["message"] = "done", 1.0, "Xong"
+        except ExtractError as e:
+            job["status"], job["error"] = "error", str(e)
+        except Exception as e:  # noqa: BLE001
+            log.exception("extract-url failed")
+            job["status"], job["error"] = "error", f"Lỗi lấy bài từ link: {e}"
+
+    asyncio.create_task(run())
+    return {"job_id": job["id"]}
+
+
 class TextIn(BaseModel):
     title: str = "Văn bản dán"
     text: str = Field(..., max_length=3_000_000)

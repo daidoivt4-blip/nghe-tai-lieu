@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 # Tesseract OCR (tiếng Việt + Anh) để đọc được PDF dạng ảnh scan
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng ca-certificates libgomp1 \
+        tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng ca-certificates libgomp1 antiword catdoc \
     && rm -rf /var/lib/apt/lists/*
 
 # Hugging Face Spaces chạy bằng user id 1000

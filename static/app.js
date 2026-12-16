@@ -388,10 +388,27 @@ document.addEventListener('dragover', (e) => e.preventDefault());
 document.addEventListener('drop', (e) => e.preventDefault());
 
 $('#btn-paste').onclick = () => {
-  const body = Sheet.open('Dán văn bản để nghe', `
-    <div class="field"><label>Tiêu đề</label><input type="text" id="paste-title" placeholder="Ví dụ: Bài báo hôm nay"></div>
-    <div class="field"><label>Nội dung</label><textarea id="paste-text" placeholder="Dán nội dung vào đây..."></textarea></div>
-    <button class="btn primary block" id="paste-go">Thêm vào thư viện</button>`);
+  const body = Sheet.open('Dán link hoặc văn bản', `
+    <div class="field"><label>🔗 Đường link bài báo / trang web</label>
+      <input type="text" id="paste-url" inputmode="url" placeholder="https://vnexpress.net/..." autocomplete="off">
+      <button class="btn primary block" id="url-go" style="margin-top:8px">Lấy bài từ link</button>
+      <p class="note">Tự bỏ quảng cáo, menu… chỉ giữ nội dung chính để đọc.</p></div>
+    <div class="field" style="margin-top:22px"><label>📝 Hoặc dán nội dung chữ</label>
+      <input type="text" id="paste-title" placeholder="Tiêu đề (không bắt buộc)" style="margin-bottom:8px">
+      <textarea id="paste-text" placeholder="Dán nội dung vào đây..."></textarea></div>
+    <button class="btn block" id="paste-go">Thêm văn bản vào thư viện</button>`);
+  body.querySelector('#url-go').onclick = async (e) => {
+    let url = $('#paste-url').value.trim();
+    if (!url) return toast('Chưa dán đường link');
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    e.target.disabled = true; e.target.textContent = 'Đang lấy bài...';
+    try {
+      const { job_id } = await API.json('/api/extract-url', { json: { url } });
+      const job = await pollJob(job_id, (j) => { e.target.textContent = j.message; });
+      const id = await Library.saveFromServer(job.result.meta, job.result.doc);
+      Sheet.close(); await Library.render(); Reader.open(id);
+    } catch (ex) { toast(ex.message, 5000); e.target.disabled = false; e.target.textContent = 'Lấy bài từ link'; }
+  };
   body.querySelector('#paste-go').onclick = async (e) => {
     const text = $('#paste-text').value.trim();
     if (!text) return toast('Chưa có nội dung');

@@ -65,13 +65,13 @@
   <main class="lib-main">
     <div class="hero" id="drop-zone">
       <h2>Tải tài liệu lên để nghe</h2>
-      <p class="muted">PDF, Word (.docx), sách EPUB, TXT — AI đọc giọng tiếng Việt tự nhiên</p>
+      <p class="muted">PDF, Word (.doc, .docx), sách EPUB/FB2, PowerPoint, ảnh chụp trang sách, bài báo từ link — AI đọc giọng tiếng Việt tự nhiên</p>
       <div class="hero-actions">
         <label class="btn primary big">
           <svg><use href="#i-upload"/></svg> Chọn file
-          <input id="file-input" type="file" accept=".pdf,.docx,.epub,.txt,.md,.html,.htm,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/epub+zip,text/plain" multiple hidden>
+          <input id="file-input" type="file" accept=".pdf,.docx,.doc,.rtf,.odt,.pptx,.epub,.fb2,.txt,.md,.html,.htm,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/epub+zip,text/plain,image/*" multiple hidden>
         </label>
-        <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán văn bản</button>
+        <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán chữ / link</button>
       </div>
     </div>
     <div id="job-list"></div>

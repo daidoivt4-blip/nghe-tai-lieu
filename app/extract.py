@@ -145,7 +145,7 @@ def _tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
-def _ocr_page(png: bytes, lang: str) -> str:
+def _ocr_page(png: bytes, lang: str, timeout: int = 300) -> str:
     import subprocess
     import tempfile
 
@@ -155,7 +155,7 @@ def _ocr_page(png: bytes, lang: str) -> str:
     try:
         out = subprocess.run(
             ["tesseract", path, "stdout", "-l", lang, "--psm", "3"],
-            capture_output=True, timeout=180,
+            capture_output=True, timeout=timeout,
         )
         return out.stdout.decode("utf-8", errors="ignore")
     finally:
@@ -484,38 +484,346 @@ def decode_text(data: bytes) -> str:
         return data.decode("cp1258", errors="replace")
 
 
-def text_to_blocks(text: str) -> list[dict]:
+def text_to_blocks(text: str, by_line: bool = False) -> list[dict]:
     text = normalize_text(text)
     blocks = []
     paras = re.split(r"\n\s*\n", text)
-    if len(paras) <= 2 and text.count("\n") > 5:
-        paras = text.split("\n")
+    if by_line or (len(paras) <= max(2, text.count("\n") // 8) and text.count("\n") > 1):
+        paras = text.split("\n")  # mỗi dòng là một đoạn (RTF, .doc, TXT không có dòng trống)
     for p in paras:
         lines = [l.strip() for l in p.splitlines() if l.strip()]
         if not lines:
             continue
         t = " ".join(lines)
-        kind = "h" if (len(t) < 90 and re.match(r"^(chương|phần|mục|bài|chapter|part)\b", t, re.I)) else "p"
+        kind = "h" if (len(t) < 90 and re.match(r"^(chương|phần|mục|bài|điều|chapter|part)\b", t, re.I)) else "p"
         blocks.append({"text": t, "kind": kind, "level": 1})
     return blocks
 
 
+# ----------------------------------------------------------------------------- Word cũ (.doc), RTF
+def extract_doc(data: bytes, progress: Progress = _noop) -> list[dict]:
+    """Word 97-2003: dùng antiword (hoặc catdoc) có sẵn trên máy chủ."""
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        progress(0.2, "Đang đọc file Word đời cũ (.doc)...")
+        text = ""
+        if shutil.which("antiword"):
+            r = subprocess.run(["antiword", "-w", "0", "-m", "UTF-8.txt", path], capture_output=True, timeout=180)
+            text = r.stdout.decode("utf-8", errors="ignore")
+        if len(text.strip()) < 20 and shutil.which("catdoc"):
+            r = subprocess.run(["catdoc", "-d", "utf-8", "-w", path], capture_output=True, timeout=180)
+            text = r.stdout.decode("utf-8", errors="ignore")
+        if not text.strip():
+            if data[:4] == b"PK\x03\x04":  # thực ra là .docx bị đặt sai đuôi
+                return extract_docx(data, progress)
+            if data[:5] in (b"{\\rtf", b"{\\rtf1"[:5]):
+                return extract_rtf(data, progress)
+            raise ExtractError("Không đọc được file .doc này. Hãy mở bằng Word → Lưu thành (Save As) → .docx rồi tải lên lại.")
+        return text_to_blocks(text, by_line=True)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def extract_rtf(data: bytes, progress: Progress = _noop) -> list[dict]:
+    from striprtf.striprtf import rtf_to_text
+
+    progress(0.3, "Đang đọc file RTF...")
+    raw = data.decode("latin-1")  # RTF là ASCII, ký tự Việt nằm trong mã \uN hoặc \'xx
+    m = re.search(r"\\ansicpg(\d+)", raw)
+    enc = f"cp{m.group(1)}" if m else "cp1258"
+    try:
+        text = rtf_to_text(raw, encoding=enc, errors="ignore")
+    except TypeError:
+        text = rtf_to_text(raw)
+    return text_to_blocks(text, by_line=True)
+
+
+# ----------------------------------------------------------------------------- OpenDocument (.odt), PowerPoint (.pptx)
+def _xml_local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def extract_odt(data: bytes, progress: Progress = _noop) -> list[dict]:
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        root = ET.fromstring(z.read("content.xml"))
+    except Exception as e:  # noqa: BLE001
+        raise ExtractError("Không đọc được file OpenDocument.") from e
+    progress(0.4, "Đang đọc file OpenDocument...")
+    blocks: list[dict] = []
+
+    def text_of(el) -> str:
+        parts = [el.text or ""]
+        for ch in el:
+            name = _xml_local(ch.tag)
+            if name == "s":
+                parts.append(" ")
+            elif name in ("tab", "line-break"):
+                parts.append(" ")
+            elif name not in ("note", "annotation"):
+                parts.append(text_of(ch))
+            parts.append(ch.tail or "")
+        return "".join(parts)
+
+    for el in root.iter():
+        name = _xml_local(el.tag)
+        if name == "h":
+            lvl = el.get("{urn:oasis:names:tc:opendocument:xmlns:text:1.0}outline-level") or "1"
+            blocks.append({"text": text_of(el), "kind": "h", "level": int(lvl) if lvl.isdigit() else 1})
+        elif name == "p":
+            t = text_of(el)
+            if t.strip():
+                blocks.append({"text": t, "kind": "p"})
+    if not blocks:
+        raise ExtractError("Không tìm thấy nội dung trong file.")
+    return blocks
+
+
+def extract_pptx(data: bytes, progress: Progress = _noop) -> list[dict]:
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as e:
+        raise ExtractError("File PowerPoint bị hỏng.") from e
+    slides = sorted(
+        (n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+        key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)),
+    )
+    if not slides:
+        raise ExtractError("Không tìm thấy trang chiếu nào.")
+    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    blocks: list[dict] = []
+    for idx, name in enumerate(slides, 1):
+        root = ET.fromstring(z.read(name))
+        paras = []
+        for p in root.iter(f"{a_ns}p"):
+            t = "".join(r.text or "" for r in p.iter(f"{a_ns}t")).strip()
+            if t:
+                paras.append(t)
+        if not paras:
+            continue
+        title = paras[0] if len(paras[0]) < 120 else ""
+        blocks.append({"text": f"Trang chiếu {idx}. {title}".strip(), "kind": "h", "level": 1})
+        for t in (paras[1:] if title else paras):
+            blocks.append({"text": t if t.endswith((".", "!", "?", ":")) else t + ".", "kind": "p"})
+        progress(idx / len(slides), f"Đang đọc trang chiếu {idx}/{len(slides)}...")
+    return blocks
+
+
+# ----------------------------------------------------------------------------- FB2, ảnh chụp
+def extract_fb2(data: bytes, progress: Progress = _noop) -> list[dict]:
+    if data[:2] == b"PK":  # .fb2.zip
+        z = zipfile.ZipFile(io.BytesIO(data))
+        data = z.read(next(n for n in z.namelist() if n.lower().endswith(".fb2")))
+    progress(0.4, "Đang đọc sách FB2...")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise ExtractError("File FB2 bị hỏng.") from e
+    blocks: list[dict] = []
+
+    def walk(el, depth: int) -> None:
+        for ch in el:
+            name = _xml_local(ch.tag)
+            if name == "binary":
+                continue
+            if name == "title":
+                t = " ".join("".join(p.itertext()).strip() for p in ch if "".join(p.itertext()).strip())
+                if t:
+                    blocks.append({"text": t, "kind": "h", "level": min(6, depth)})
+            elif name in ("p", "v", "subtitle", "text-author"):
+                t = "".join(ch.itertext()).strip()
+                if t:
+                    blocks.append({"text": t, "kind": "h" if name == "subtitle" else "p", "level": min(6, depth + 1)})
+            elif name in ("section", "body", "poem", "stanza", "cite", "epigraph"):
+                walk(ch, depth + (1 if name == "section" else 0))
+
+    for body in root:
+        if _xml_local(body.tag) == "body":
+            walk(body, 1)
+    if not blocks:
+        raise ExtractError("Không tìm thấy nội dung trong sách FB2.")
+    return blocks
+
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
+
+
+def extract_image(data: bytes, progress: Progress = _noop) -> list[dict]:
+    """Ảnh chụp trang sách / tài liệu -> nhận dạng chữ (OCR tiếng Việt)."""
+    if not _tesseract_available():
+        raise ExtractError("Máy chủ chưa có bộ nhận dạng chữ (OCR) để đọc ảnh.")
+    import pymupdf
+
+    progress(0.2, "Đang chuẩn bị ảnh...")
+    try:
+        pix = pymupdf.Pixmap(data)
+    except Exception as e:  # noqa: BLE001
+        raise ExtractError("Không mở được ảnh (hỗ trợ JPG, PNG, WEBP, BMP, TIFF).") from e
+    if pix.alpha or pix.n > 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    # thu nhỏ ảnh quá lớn (ảnh điện thoại 12-50 MP) để nhận dạng nhanh mà vẫn đủ rõ
+    longest = max(pix.width, pix.height)
+    if longest > 2400:
+        f = 2400 / longest
+        pix = pymupdf.Pixmap(pix, int(pix.width * f), int(pix.height * f), None)
+    gray = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+    progress(0.4, "Đang nhận dạng chữ trong ảnh (có thể mất 1-3 phút)...")
+    text = _ocr_page(gray.tobytes("png"), "vie+eng", timeout=600)
+    blocks = _ocr_text_to_blocks(normalize_text(text))
+    if not blocks:
+        raise ExtractError("Không nhận ra chữ nào trong ảnh. Hãy chụp rõ, thẳng và đủ sáng.")
+    return blocks
+
+
+# ----------------------------------------------------------------------------- bài báo từ đường link
+def _check_public_url(url: str) -> None:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ExtractError("Đường link không hợp lệ (cần bắt đầu bằng http:// hoặc https://).")
+    try:
+        infos = socket.getaddrinfo(u.hostname, None)
+    except socket.gaierror as e:
+        raise ExtractError("Không tìm thấy trang web này. Kiểm tra lại đường link.") from e
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ExtractError("Không thể mở đường link nội bộ.")
+
+
+def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
+    """Tải trang web, lấy phần nội dung chính (bỏ menu, quảng cáo). Trả về (tiêu đề, blocks)."""
+    import urllib.error
+    import urllib.request
+
+    url = url.strip()
+    _check_public_url(url)
+    progress(0.2, "Đang tải trang web...")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+        "Accept-Language": "vi,en;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            ctype = r.headers.get("Content-Type", "")
+            cenc = (r.headers.get("Content-Encoding") or "").lower()
+            raw = r.read(30 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 429, 503):
+            raise ExtractError(
+                "Trang web này không cho đọc tự động (bị chặn). Hãy mở trang, bôi đen → sao chép nội dung "
+                "rồi dán vào ô \"Dán nội dung chữ\", hoặc dùng link từ nguồn khác (chinhphu.vn, vbpl.vn...)."
+            ) from e
+        raise ExtractError(f"Không tải được trang web (lỗi {e.code}).") from e
+    except Exception as e:  # noqa: BLE001
+        raise ExtractError(f"Không tải được trang web ({e}).") from e
+    try:
+        if cenc == "gzip" or raw[:2] == b"\x1f\x8b":
+            import gzip
+            raw = gzip.decompress(raw)
+        elif cenc == "deflate":
+            import zlib
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+        elif cenc == "br":
+            import brotli  # type: ignore
+            raw = brotli.decompress(raw)
+    except Exception as e:  # noqa: BLE001
+        raise ExtractError("Không giải nén được nội dung trang web.") from e
+    if "pdf" in ctype or raw[:5] == b"%PDF-":
+        return "", extract_pdf(raw, progress)
+    progress(0.6, "Đang lấy nội dung chính của bài...")
+    m = re.search(rb'charset=["\']?([\w-]+)', raw[:4000])
+    try:
+        html = raw.decode(m.group(1).decode() if m else "utf-8", errors="replace")
+    except LookupError:
+        html = raw.decode("utf-8", errors="replace")
+    title, blocks = "", []
+    try:
+        import trafilatura
+
+        md = trafilatura.extract(html, url=url, output_format="markdown", include_comments=False,
+                                 include_tables=True, favor_recall=True)
+        meta = trafilatura.extract_metadata(html)
+        title = (meta.title if meta and meta.title else "") or ""
+        for para in re.split(r"\n\s*\n", md or ""):
+            para = para.strip()
+            if not para:
+                continue
+            if para.startswith("|"):  # bảng markdown -> mỗi hàng một đoạn, các ô cách nhau dấu phẩy
+                for row in para.splitlines():
+                    cells = [c.strip() for c in row.strip().strip("|").split("|")]
+                    cells = [c for c in cells if c and not re.fullmatch(r":?-{2,}:?", c)]
+                    if cells:
+                        blocks.append({"text": ", ".join(cells), "kind": "p"})
+                continue
+            h = re.match(r"^(#{1,6})\s+(.*)", para)
+            if h:
+                blocks.append({"text": h.group(2), "kind": "h", "level": len(h.group(1))})
+            else:
+                para = re.sub(r"^[-*]\s+", "", para, flags=re.M)
+                para = re.sub(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}", r"\1", para)  # bỏ định dạng markdown
+                para = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", para)       # [chữ](link) -> chữ
+                para = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", para)  # bỏ ký tự thoát markdown "1\."
+                blocks.append({"text": para.replace("\n", " "), "kind": "p"})
+    except ImportError:
+        pass
+    if not blocks:
+        blocks = html_to_blocks(html)
+    if not title:
+        t = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+        title = re.sub(r"\s+", " ", t.group(1)).strip() if t else url
+    if title and not (blocks and blocks[0]["text"].strip() == title.strip()):
+        blocks.insert(0, {"text": title, "kind": "h", "level": 1})
+    return title[:200], blocks
+
+
 # ----------------------------------------------------------------------------- dispatcher
-SUPPORTED = {".pdf", ".docx", ".epub", ".txt", ".md", ".html", ".htm"}
+SUPPORTED = {".pdf", ".docx", ".doc", ".rtf", ".odt", ".pptx", ".epub", ".fb2", ".txt", ".md", ".html", ".htm"} | IMAGE_EXT
 
 
 def extract(filename: str, data: bytes, progress: Progress = _noop) -> list[dict]:
-    ext = os.path.splitext(filename.lower())[1]
+    name = filename.lower()
+    ext = os.path.splitext(name)[1]
     if ext == ".pdf" or data[:5] == b"%PDF-":
         return extract_pdf(data, progress)
-    if ext == ".docx":
+    if ext == ".docx" or ext == ".docm" or ext == ".dotx":
         return extract_docx(data, progress)
+    if ext in (".doc", ".dot"):
+        return extract_doc(data, progress)
+    if ext == ".rtf" or data[:5] == b"{\\rtf":
+        return extract_rtf(data, progress)
+    if ext in (".odt", ".ott"):
+        return extract_odt(data, progress)
+    if ext in (".pptx", ".ppsx"):
+        return extract_pptx(data, progress)
     if ext == ".epub":
         return extract_epub(data, progress)
-    if ext in (".html", ".htm"):
+    if ext == ".fb2" or name.endswith(".fb2.zip"):
+        return extract_fb2(data, progress)
+    if ext in IMAGE_EXT:
+        return extract_image(data, progress)
+    if ext in (".html", ".htm", ".xhtml"):
         return html_to_blocks(decode_text(data))
-    if ext in (".txt", ".md"):
+    if ext in (".txt", ".md", ".text", ".csv"):
         return text_to_blocks(decode_text(data))
-    if ext == ".doc":
-        raise ExtractError("File .doc (Word đời cũ) chưa hỗ trợ. Hãy mở bằng Word → Lưu thành (Save As) → chọn .docx rồi tải lên lại.")
-    raise ExtractError(f"Định dạng {ext or 'không rõ'} chưa được hỗ trợ. Hỗ trợ: PDF, Word (.docx), EPUB, TXT.")
+    if ext == ".ppt":
+        raise ExtractError("File PowerPoint đời cũ (.ppt) chưa hỗ trợ. Hãy mở bằng PowerPoint → Lưu thành .pptx.")
+    if ext in (".mobi", ".azw", ".azw3"):
+        raise ExtractError("Sách Kindle (.mobi/.azw3) chưa hỗ trợ. Hãy đổi sang EPUB (ví dụ bằng Calibre) rồi tải lên.")
+    raise ExtractError(f"Định dạng {ext or 'không rõ'} chưa được hỗ trợ.")
