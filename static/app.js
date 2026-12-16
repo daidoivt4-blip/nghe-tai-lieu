@@ -329,6 +329,7 @@ const SERVER_FIELDS = [
   'id', 'title', 'ext', 'added', 'chars', 'segCount', 'pos', 'finished',
   'updated', 'opened', 'cat', 'cat_manual', 'fav', 'bookmarks',
   'series', 'series_manual', 'vol', 'code', 'sub', 'cver',
+  'auto_added', 'issuer', 'src_url',
 ];
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => k in o).map((k) => [k, o[k]]));
 const Sync = {
@@ -410,6 +411,7 @@ const Library = {
   },
   matchShelf(d, shelf, seriesCounts = null) {
     if (shelf === 'all') return true;
+    if (shelf === 'auto') return !!d.auto_added;
     if (shelf === 'series') {
       const s = inferSeries(d).series;
       return !!(s && (!seriesCounts || (seriesCounts.get(s) || 0) >= 2 || d.series_manual));
@@ -488,6 +490,7 @@ const Library = {
         ${d.sub ? `<div class="doc-sub">${fq ? highlightMatch(d.sub, this.query) : esc(d.sub)}</div>` : ''}
         <div class="doc-meta">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)} · ${status} · ${fmtDate(d.opened || d.added)}</div>
         <div class="doc-badges">
+          ${d.auto_added ? '<span class="badge auto-new">🆕 Tự động cập nhật</span>' : ''}
           ${d.fav ? '<span class="badge fav">⭐ Trọng tâm</span>' : ''}
           ${d.code ? `<span class="badge code">${esc(d.code)}</span>` : ''}
           ${vol > 0 ? `<span class="badge vol">Tập ${vol}</span>` : ''}
@@ -502,9 +505,13 @@ const Library = {
     </div>`;
   },
   seriesBoxHTML(seriesName, vols, fq) {
+    const hasVolNums = vols.some((x) => inferSeries(x).vol > 0);
     const sorted = [...vols].sort((a, b) => {
-      const va = inferSeries(a).vol || 9999, vb = inferSeries(b).vol || 9999;
-      return va !== vb ? va - vb : VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+      if (hasVolNums) {
+        const va = inferSeries(a).vol || 9999, vb = inferSeries(b).vol || 9999;
+        return va !== vb ? va - vb : VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+      }
+      return (b.added || 0) - (a.added || 0);
     });
     const isOpen = !!fq || this.openSeries.has(seriesName);
     const totalChars = sorted.reduce((a, x) => a + (x.chars || 0), 0);
@@ -514,38 +521,39 @@ const Library = {
     }, 0);
     const totalPct = totalChars ? Math.round((doneChars / totalChars) * 100) : 0;
     const finishedCnt = sorted.filter((x) => x.finished).length;
-    // Tập ưu tiên khi bấm ▶ trên Bộ sách: tập đang mở, hoặc tập đang nghe dở gần nhất, hoặc tập đầu tiên chưa xong
     const activeVol = sorted.find((x) => Reader.meta?.id === x.id)
       || [...sorted].filter((x) => !x.finished && (x.pos || 0) > 0).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0]
       || sorted.find((x) => !x.finished)
       || sorted[0];
     const activeNum = inferSeries(activeVol).vol;
     const nums = sorted.map((x) => inferSeries(x).vol).filter((n) => n > 0);
-    const rangeTxt = nums.length >= 2 ? `Tập ${Math.min(...nums)} → Tập ${Math.max(...nums)}` : `${sorted.length} tài liệu`;
+    const unit = hasVolNums ? 'tập' : 'văn bản';
+    const rangeTxt = nums.length >= 2 ? `Tập ${Math.min(...nums)} → Tập ${Math.max(...nums)}` : `${sorted.length} ${unit}`;
 
     return `<div class="series-box ${isOpen ? 'open' : ''}" data-series-box="${esc(seriesName)}">
       <div class="series-head" data-series-tog="${esc(seriesName)}">
         <div class="series-stack">
           <img alt="" src="${Cover.get(sorted[0])}">
-          <span class="series-cnt">${sorted.length} tập</span>
+          <span class="series-cnt">${sorted.length} ${hasVolNums ? 'tập' : 'VB'}</span>
         </div>
         <div class="series-info">
-          <div class="series-title">📦 Bộ: ${fq ? highlightMatch(seriesName, this.query) : esc(seriesName)}</div>
-          <div class="series-sub">${esc(rangeTxt)} · Tổng ~${fmtDur(totalChars / CHARS_PER_SEC)} · ${finishedCnt ? `Hoàn thành ${finishedCnt}/${sorted.length} tập` : (totalPct > 0 ? `Đã nghe ${totalPct}%` : 'Sắp xếp chuẩn thứ tự tập')}</div>
+          <div class="series-title">📦 ${hasVolNums ? 'Bộ sách' : 'Hồ sơ'}: ${fq ? highlightMatch(seriesName, this.query) : esc(seriesName)}</div>
+          <div class="series-sub">${esc(rangeTxt)} · Tổng ~${fmtDur(totalChars / CHARS_PER_SEC)} · ${finishedCnt ? `Hoàn thành ${finishedCnt}/${sorted.length}` : (totalPct > 0 ? `Đã nghe ${totalPct}%` : (hasVolNums ? 'Sắp xếp chuẩn thứ tự tập' : 'Cập nhật mới nhất lên đầu'))}</div>
           <div class="doc-bar"><i style="width:${totalPct}%"></i></div>
         </div>
         <div class="series-acts">
           <button type="button" class="series-play" data-series-play="${esc(activeVol.id)}">▶ ${activeNum ? `Tập ${activeNum}` : 'Nghe'}</button>
-          <button type="button" class="series-tog" data-series-tog="${esc(seriesName)}">${isOpen ? '▴ Thu gọn' : `▾ Mở ${sorted.length} tập`}</button>
+          <button type="button" class="series-tog" data-series-tog="${esc(seriesName)}">${isOpen ? '▴ Thu gọn' : `▾ Mở ${sorted.length} ${unit}`}</button>
         </div>
       </div>
       ${isOpen ? `<div class="series-vols">${sorted.map((v, idx) => {
-        const vn = inferSeries(v).vol || (idx + 1);
+        const vn = inferSeries(v).vol;
         const pct = v.segCount ? Math.round((v.pos || 0) / Math.max(1, v.segCount - 1) * 100) : 0;
         const st = v.finished ? '✔ Đã xong' : pct > 0 ? `Đang nghe ${pct}%` : 'Chưa nghe';
         const now = Reader.meta?.id === v.id;
+        const pill = vn > 0 ? `Tập ${String(vn).padStart(2, '0')}` : (v.code || (v.auto_added ? '🆕 Mới' : `#${idx + 1}`));
         return `<div class="vol-row ${now ? 'now' : ''}" data-id="${esc(v.id)}">
-          <span class="vol-num">Tập ${String(vn).padStart(2, '0')}</span>
+          <span class="vol-num">${esc(pill)}</span>
           <div class="vol-body">
             <div class="vol-title">${fq ? highlightMatch(v.title, this.query) : esc(v.title)}</div>
             <div class="vol-sub">${v.sub ? esc(v.sub) + ' · ' : ''}~${fmtDur((v.chars || 0) / CHARS_PER_SEC)} · ${st}</div>
@@ -578,7 +586,10 @@ const Library = {
           seenSeries.add(s);
           // Chỉ lấy các tập thuộc tủ hiện tại (hoặc tất cả nếu không chia tủ)
           const subVols = showCabHeaders ? sGroup.filter((x) => guessCat(x) === ck) : sGroup;
-          if (subVols.length >= 2) { inner.push(this.seriesBoxHTML(s, subVols, fq)); continue; }
+          if (subVols.length >= 2 || (subVols.length === 1 && subVols[0].series_manual)) {
+            inner.push(this.seriesBoxHTML(s, subVols, fq));
+            continue;
+          }
         }
         inner.push(this.docCardHTML(d, fq));
       }
@@ -652,6 +663,7 @@ const Library = {
     // Hệ thống Kệ & Tủ chuyên ngành khoa học
     const shelfDefs = [
       ['all', '🗂️ Toàn bộ kho'],
+      ['auto', '🆕 Tự động mới về'],
       ['series', '📦 Bộ sách · Hồ sơ'],
       ['reading', '▶ Đang nghiên cứu'],
       ['fav', '⭐ Trọng tâm'],
@@ -695,7 +707,7 @@ const Library = {
     } else if (lview === 'table') {
       list.innerHTML = this.renderTable(docs, fq);
     } else {
-      const showCabHeaders = curShelf === 'all' && sortBy === 'scientific' && !fq;
+      const showCabHeaders = curShelf === 'all' && !fq;
       list.innerHTML = this.renderCabinetBlocks(docs, fq, showCabHeaders);
     }
   },
@@ -3613,32 +3625,157 @@ const Stats = {
 $('#lib-stats').onclick = () => Stats.open();
 $('#goal-bar').onclick = () => Stats.open();
 
-/* ---------- ⚖️ Cổng Chính sách, Luật & Nghị quyết mới trực tuyến ---------- */
+/* ---------- ⚖️ Cổng Chính sách, Luật & Văn bản Đảng + Tự động cập nhật ---------- */
 const PolicyHub = {
   kind: 'new',
+  cfg: null,
+  cfgOpen: false,
   open() {
     const tabs = [
-      ['new', '🔥 Chính sách mới'],
-      ['law', '📜 Toàn văn Luật · NĐ'],
-      ['res', '🏛️ Nghị quyết mới'],
+      ['new', '🔥 Mới nhất'],
+      ['party', '🚩 Văn bản Đảng'],
+      ['na', '🏛️ Quốc hội · Luật'],
+      ['gov', '🏢 Chính phủ · NĐ'],
       ['newpoints', '✨ Điểm mới hiệu lực'],
     ];
-    const body = Sheet.open('⚖️ Chính sách, Luật & Nghị quyết mới', `
-      <p class="note" style="margin-top:0">Cập nhật trực tiếp từ <b>Cổng Xây dựng chính sách, pháp luật – Chính phủ</b>. Bấm vào văn bản nào là tải toàn văn và đọc cho bạn nghe ngay.</p>
+    const body = Sheet.open('⚖️ Văn bản Đảng · Quốc hội · Chính phủ', `
+      <div id="pol-auto" class="autosync-box">
+        <div class="note">Đang kiểm tra chế độ tự động cập nhật văn bản mới...</div>
+      </div>
       <form id="pol-form" class="lib-toolbar" style="margin-bottom:8px">
         <div class="search-box">
           <svg><use href="#i-search"/></svg>
-          <input id="pol-q" type="text" placeholder="Tìm Luật, Nghị quyết, BHXH, đất đai, thuế..." autocomplete="off">
+          <input id="pol-q" type="text" placeholder="Tìm Nghị quyết TW, Luật, Nghị định, đất đai, thuế..." autocomplete="off">
         </div>
         <button class="btn primary" type="submit" style="padding:10px 14px">Tìm</button>
       </form>
       <div class="shelves" id="pol-tabs">
         ${tabs.map(([k, l]) => `<button type="button" class="shelf-chip ${k === this.kind ? 'on' : ''}" data-pkind="${k}">${l}</button>`).join('')}
       </div>
-      <div id="pol-list" class="search-list"><p class="note">Đang lấy văn bản mới nhất từ Cổng Chính phủ...</p></div>`);
+      <div id="pol-list" class="search-list"><p class="note">Đang lấy văn bản mới nhất...</p></div>`);
 
+    const autoBox = body.querySelector('#pol-auto');
     const listEl = body.querySelector('#pol-list'), qIn = body.querySelector('#pol-q');
     let curItems = [];
+
+    const srcLabels = { party: '🚩 Đảng', na: '🏛️ Quốc hội', gov: '🏢 Chính phủ' };
+    const renderAutoBox = () => {
+      const c = this.cfg;
+      if (!c) return;
+      const srcs = (c.sources || []).map((s) => srcLabels[s] || s);
+      const lastTxt = c.last_check
+        ? `Kiểm tra gần nhất: ${fmtDate(c.last_check)} (${new Date(c.last_check).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })})`
+        : 'Chưa chạy đợt tự động nào';
+      autoBox.innerHTML = `
+        <div class="autosync-top">
+          <div class="autosync-status">
+            <span class="autosync-dot ${c.enabled ? '' : 'off'}"></span>
+            <span>Tự động cập nhật: <b>${c.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT'}</b></span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="series-play" id="pol-sync-now" ${c.running ? 'disabled' : ''}>${c.running ? '⏳ Đang quét...' : '🔄 Cập nhật ngay'}</button>
+            <button type="button" class="series-tog" id="pol-cfg-tog">⚙️ ${this.cfgOpen ? 'Đóng' : 'Cài đặt'}</button>
+          </div>
+        </div>
+        <div class="note" style="margin:0;font-size:12.4px">
+          Nguồn theo dõi: <b>${srcs.length ? srcs.join(' · ') : 'Chưa chọn nguồn'}</b> · Chu kỳ: <b>${c.interval_hours} giờ/lần</b> · ${lastTxt}${c.auto_doc_count ? ` · Đã nạp tự động <b>${c.auto_doc_count}</b> văn bản` : ''}
+        </div>
+        ${this.cfgOpen ? `<div class="autosync-cfg">
+          <div>
+            <div style="font-size:12.8px;font-weight:700;margin-bottom:6px">Chế độ tự động nạp về Kho sách</div>
+            <div class="seg-ctl">
+              <button type="button" data-ap-en="1" class="${c.enabled ? 'sel' : ''}">Bật tự động</button>
+              <button type="button" data-ap-en="0" class="${!c.enabled ? 'sel' : ''}">Tắt</button>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12.8px;font-weight:700;margin-bottom:6px">Chọn cơ quan ban hành cần tự động lấy văn bản mới</div>
+            <div class="src-checks">
+              ${[['party', '🚩 Đảng (BCT · BBT · TW)'], ['na', '🏛️ Quốc hội (Luật · NQ)'], ['gov', '🏢 Chính phủ (NĐ · QĐ)']].map(([k, lbl]) =>
+                `<button type="button" class="src-pill ${(c.sources || []).includes(k) ? 'on' : ''}" data-ap-src="${k}">${lbl}</button>`).join('')}
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12.8px;font-weight:700;margin-bottom:6px">Phạm vi lọc văn bản</div>
+            <div class="seg-ctl">
+              <button type="button" data-ap-sc="official" class="${c.scope === 'official' ? 'sel' : ''}">Văn bản số hiệu & Toàn văn</button>
+              <button type="button" data-ap-sc="full" class="${c.scope === 'full' ? 'sel' : ''}">Chỉ bản TOÀN VĂN</button>
+              <button type="button" data-ap-sc="all" class="${c.scope === 'all' ? 'sel' : ''}">Mọi chính sách</button>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12.8px;font-weight:700;margin-bottom:6px">Chu kỳ tự kiểm tra ngầm</div>
+            <div class="seg-ctl">
+              ${[3, 6, 12, 24].map((h) => `<button type="button" data-ap-hr="${h}" class="${c.interval_hours === h ? 'sel' : ''}">${h === 24 ? 'Mỗi ngày' : h + ' giờ'}</button>`).join('')}
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12.8px;font-weight:700;margin-bottom:6px">Tổ chức trong Tủ Nghị quyết · Pháp luật</div>
+            <div class="seg-ctl">
+              <button type="button" data-ap-grp="1" class="${c.auto_group_series ? 'sel' : ''}">Gom gọn 3 Hồ sơ (Đảng / QH / CP)</button>
+              <button type="button" data-ap-grp="0" class="${!c.auto_group_series ? 'sel' : ''}">Để rời từng bài</button>
+            </div>
+          </div>
+        </div>` : ''}`;
+    };
+
+    const loadAutoCfg = async () => {
+      try {
+        this.cfg = await API.json('/api/auto-policy');
+        renderAutoBox();
+      } catch (_) {
+        autoBox.hidden = true;
+      }
+    };
+
+    const saveAutoPatch = async (patch) => {
+      try {
+        this.cfg = await API.json('/api/auto-policy', { method: 'PUT', json: patch });
+        renderAutoBox();
+        toast('✅ Đã lưu cài đặt tự động cập nhật văn bản');
+      } catch (ex) { toast(ex.message); }
+    };
+
+    autoBox.onclick = async (e) => {
+      if (e.target.closest('#pol-cfg-tog')) {
+        this.cfgOpen = !this.cfgOpen;
+        renderAutoBox();
+        return;
+      }
+      const syncBtn = e.target.closest('#pol-sync-now');
+      if (syncBtn) {
+        syncBtn.disabled = true; syncBtn.textContent = '⏳ Đang quét 3 nguồn...';
+        try {
+          const r = await API.json('/api/auto-policy/sync', { json: { max_items: 4 } });
+          this.cfg = r.config;
+          await Sync.pull();
+          await Library.render();
+          renderAutoBox();
+          const n = (r.added || []).length;
+          toast(n > 0 ? `🆕 Đã tự động nạp ${n} văn bản mới của Đảng / Quốc hội / Chính phủ vào kho!` : '✔ Kho sách đã có đầy đủ các văn bản mới nhất', 4800);
+        } catch (ex) {
+          toast(ex.message);
+          syncBtn.disabled = false; syncBtn.textContent = '🔄 Cập nhật ngay';
+        }
+        return;
+      }
+      const en = e.target.closest('[data-ap-en]');
+      if (en) return saveAutoPatch({ enabled: en.dataset.apEn === '1' });
+      const src = e.target.closest('[data-ap-src]');
+      if (src) {
+        const k = src.dataset.apSrc;
+        const cur = new Set(this.cfg?.sources || []);
+        if (cur.has(k)) cur.delete(k); else cur.add(k);
+        return saveAutoPatch({ sources: [...cur] });
+      }
+      const sc = e.target.closest('[data-ap-sc]');
+      if (sc) return saveAutoPatch({ scope: sc.dataset.apSc });
+      const hr = e.target.closest('[data-ap-hr]');
+      if (hr) return saveAutoPatch({ interval_hours: +hr.dataset.apHr });
+      const grp = e.target.closest('[data-ap-grp]');
+      if (grp) return saveAutoPatch({ auto_group_series: grp.dataset.apGrp === '1' });
+    };
+
     const load = async (q = '') => {
       listEl.innerHTML = '<p class="note">Đang tải danh sách văn bản chính thống...</p>';
       try {
@@ -3646,21 +3783,23 @@ const PolicyHub = {
         const r = await API.json(url);
         curItems = r.items || [];
         if (!curItems.length) {
-          listEl.innerHTML = '<div class="empty"><p>Không tìm thấy văn bản phù hợp. Hãy thử từ khoá ngắn hơn (ví dụ: Luật Đất đai, Nghị quyết 57, lương hưu).</p></div>';
+          listEl.innerHTML = '<div class="empty"><p>Không tìm thấy văn bản phù hợp. Hãy thử từ khoá ngắn hơn (ví dụ: Luật Đấu thầu, Nghị quyết 80, Bộ Chính trị).</p></div>';
           return;
         }
-        listEl.innerHTML = curItems.map((it, idx) => `
-          <div class="policy-card">
+        listEl.innerHTML = curItems.map((it, idx) => {
+          const issIcon = it.issuer === 'party' ? '🚩' : (it.issuer === 'na' ? '🏛️' : '🏢');
+          return `<div class="policy-card">
             <div class="policy-head">
-              <span class="p-badge ${it.full ? 'full' : ''}">${esc(it.badge || 'VĂN BẢN')}</span>
-              <span>${esc([it.source, it.date].filter(Boolean).join(' · '))}</span>
+              <span class="p-badge ${it.full ? 'full' : ''}">${issIcon} ${esc(it.badge || 'VĂN BẢN')}</span>
+              <span>${esc([it.code, it.date].filter(Boolean).join(' · '))}</span>
             </div>
             <div class="policy-title">${esc(it.title)}</div>
             ${it.desc ? `<div class="policy-desc">${esc(it.desc)}</div>` : ''}
             <div class="row-btns" style="margin-top:4px">
-              <button type="button" class="btn primary" data-pol-listen="${idx}" style="padding:9px 12px;font-size:14px">🎧 Tải về thư viện & Nghe ngay</button>
+              <button type="button" class="btn primary" data-pol-listen="${idx}" style="padding:9px 12px;font-size:14px">🎧 Tải về kho sách & Nghe ngay</button>
             </div>
-          </div>`).join('');
+          </div>`;
+        }).join('');
       } catch (e) {
         listEl.innerHTML = `<p class="err">Không kết nối được nguồn văn bản: ${esc(e.message)}</p>`;
       }
@@ -3683,7 +3822,7 @@ const PolicyHub = {
       const b = e.target.closest('[data-pol-listen]'); if (!b) return;
       const it = curItems[+b.dataset.polListen];
       if (!it) return;
-      P.unlock(); // mở khoá âm thanh iPhone ngay trong thao tác chạm
+      P.unlock();
       b.disabled = true; b.textContent = '⏳ Đang lấy toàn văn...';
       try {
         const { job_id } = await API.json('/api/extract-url', { json: { url: it.url } });
@@ -3696,9 +3835,10 @@ const PolicyHub = {
       } catch (ex) {
         toast(ex.message, 5000);
         b.disabled = false;
-        b.textContent = '🎧 Tải về thư viện & Nghe ngay';
+        b.textContent = '🎧 Tải về kho sách & Nghe ngay';
       }
     };
+    loadAutoCfg();
     load('');
   },
 };

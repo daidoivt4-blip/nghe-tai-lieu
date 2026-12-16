@@ -19,8 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import tts
-from .extract import ExtractError, _tesseract_available, extract, extract_images
-from .policy import fetch_policies
+from .extract import ExtractError, _tesseract_available, extract, extract_images, extract_url
+from .policy import ISSUER_LABELS, ISSUER_SERIES, fetch_autosync_candidates, fetch_policies
 from .store import auto_category, store
 from .summarize import summarize_segments
 from .textproc import build_document
@@ -43,6 +43,7 @@ app = FastAPI(title="Nghe Tài Liệu", version=VERSION, docs_url=None, redoc_ur
 async def _startup() -> None:
     await asyncio.to_thread(store.init)
     asyncio.create_task(store.sync_loop())
+    asyncio.create_task(_auto_policy_daemon())
 
 
 @app.on_event("shutdown")
@@ -438,6 +439,118 @@ async def summarize_api(body: SummarizeIn):
 async def policies_api(kind: str = "new", q: str = ""):
     items = await asyncio.to_thread(fetch_policies, kind, q[:150])
     return {"items": items}
+
+
+# ----------------------------------------------------------------------------- tự động cập nhật văn bản Đảng · Quốc hội · Chính phủ
+_AUTO_POLICY_LOCK = asyncio.Lock()
+_AUTO_POLICY_RUNNING = False
+
+
+def _sync_policies_blocking(max_override: int | None = None) -> dict:
+    cfg = store.get_auto_policy()
+    sources = cfg.get("sources") or []
+    if not sources:
+        return {"ok": True, "checked": 0, "added": [], "config": cfg}
+    limit = max(1, min(10, int(max_override or cfg.get("max_per_sync") or 3)))
+    candidates = fetch_autosync_candidates(sources, scope=cfg.get("scope", "official"))
+    added_metas: list[dict] = []
+    seen_urls: list[str] = []
+
+    for cand in candidates:
+        if len(added_metas) >= limit:
+            break
+        url = cand["url"]
+        title = cand["title"]
+        code = cand.get("code") or ""
+        if store.has_policy_doc(url, title, code):
+            continue
+        seen_urls.append(url)
+        try:
+            ext_title, blocks = extract_url(url)
+            doc = build_document(blocks, title or ext_title or "Văn bản mới")
+            if not doc["paragraphs"] or int(doc.get("chars") or 0) < 900:
+                continue
+            meta = _new_meta(doc, "van-ban.web")
+            issuer = cand.get("issuer") or "gov"
+            meta["cat"] = "law"
+            meta["cat_manual"] = True
+            meta["auto_added"] = True
+            meta["issuer"] = issuer
+            meta["src_url"] = url
+            if code:
+                meta["code"] = code
+            if cfg.get("auto_group_series", True):
+                meta["series"] = ISSUER_SERIES.get(issuer, "Văn bản pháp luật mới")
+                meta["series_manual"] = True
+            date_part = f" ({cand['date']})" if cand.get("date") else ""
+            code_part = f" · Số hiệu: {code}" if code else ""
+            meta["sub"] = f"🆕 Tự động cập nhật{date_part} · {ISSUER_LABELS.get(issuer, 'Văn bản mới')}{code_part}"[:180]
+            saved = store.add(meta, {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]})
+            added_metas.append(saved)
+            log.info("Tự động cập nhật văn bản [%s]: %s", issuer, saved.get("title"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Bỏ qua văn bản tự động %s: %s", url, e)
+
+    updated_cfg = store.record_auto_policy_sync([m["title"] for m in added_metas], seen_urls)
+    return {"ok": True, "checked": len(candidates), "added": added_metas, "config": updated_cfg}
+
+
+async def run_auto_policy_sync(max_override: int | None = None) -> dict:
+    global _AUTO_POLICY_RUNNING
+    async with _AUTO_POLICY_LOCK:
+        _AUTO_POLICY_RUNNING = True
+        try:
+            return await asyncio.to_thread(_sync_policies_blocking, max_override)
+        finally:
+            _AUTO_POLICY_RUNNING = False
+
+
+async def _auto_policy_daemon() -> None:
+    """Tiến trình ngầm tự động kiểm tra và nạp văn bản mới của Đảng, Quốc hội, Chính phủ theo chu kỳ."""
+    await asyncio.sleep(16)
+    while True:
+        try:
+            cfg = store.get_auto_policy()
+            if cfg.get("enabled") and cfg.get("sources"):
+                interval_ms = int(cfg.get("interval_hours") or 6) * 3600 * 1000
+                last_check = int(cfg.get("last_check") or 0)
+                if int(time.time() * 1000) - last_check >= interval_ms:
+                    await run_auto_policy_sync()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Tiến trình tự động cập nhật văn bản lỗi: %s", e)
+        await asyncio.sleep(900)  # kiểm tra lịch mỗi 15 phút
+
+
+class AutoPolicyPatchIn(BaseModel):
+    enabled: bool | None = None
+    sources: list[str] | None = None
+    scope: str | None = None
+    interval_hours: int | None = Field(default=None, ge=1, le=72)
+    max_per_sync: int | None = Field(default=None, ge=1, le=10)
+    auto_group_series: bool | None = None
+
+
+class AutoPolicySyncIn(BaseModel):
+    max_items: int | None = Field(default=None, ge=1, le=10)
+
+
+@app.get("/api/auto-policy", dependencies=[Depends(require_auth)])
+async def get_auto_policy_api():
+    cfg = store.get_auto_policy()
+    cfg["running"] = _AUTO_POLICY_RUNNING
+    return cfg
+
+
+@app.put("/api/auto-policy", dependencies=[Depends(require_auth)])
+async def put_auto_policy_api(body: AutoPolicyPatchIn):
+    cfg = await asyncio.to_thread(store.update_auto_policy, body.model_dump(exclude_none=True))
+    cfg["running"] = _AUTO_POLICY_RUNNING
+    return cfg
+
+
+@app.post("/api/auto-policy/sync", dependencies=[Depends(require_auth)])
+async def trigger_auto_policy_sync(body: AutoPolicySyncIn | None = None):
+    return await run_auto_policy_sync(body.max_items if body else None)
 
 
 class LibSearchIn(BaseModel):

@@ -296,7 +296,7 @@ def fold_vi(s: str) -> str:
 
 
 _DOC_CODE_RE = re.compile(
-    r"\b(\d{1,4}(?:/\d{4})?[-/][A-ZĐ]{1,6}(?:[-/][A-ZĐ0-9]{1,8})?)\b"
+    r"\b(\d{1,4}(?:/\d{4})?[-/][A-ZĐ]{1,7}\d{0,2}(?:[-/][A-ZĐ0-9]{1,9})?)\b"
 )
 _LAW_RE = re.compile(
     r"\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|nq[-/]|nđ[-/]|qđ[-/]|tt[-/]|ct[-/]|kl[-/])\b",
@@ -343,7 +343,10 @@ def auto_category(title: str, ext: str = "", chars: int = 0, sample_text: str = 
 
 
 def _extract_doc_code(title: str, head_text: str = "") -> str:
-    for src in (title, head_text[:800]):
+    if "dự thảo" in (title or "").lower():
+        m0 = _DOC_CODE_RE.search((title or "").upper())
+        return m0.group(1) if m0 else ""
+    for src in (title, head_text[:600]):
         m = _DOC_CODE_RE.search((src or "").upper())
         if m:
             code = m.group(1)

@@ -115,7 +115,21 @@ META_FIELDS = (
     "id", "title", "ext", "added", "chars", "segCount", "pos", "finished",
     "updated", "opened", "cat", "cat_manual", "fav", "bookmarks",
     "series", "series_manual", "vol", "code", "sub", "cver",
+    "auto_added", "issuer", "src_url",
 )
+
+DEFAULT_AUTO_POLICY: dict = {
+    "enabled": True,
+    "sources": ["party", "na", "gov"],  # Đảng, Quốc hội, Chính phủ
+    "scope": "official",                # 'full' | 'official' | 'all'
+    "interval_hours": 6,
+    "max_per_sync": 3,
+    "auto_group_series": True,
+    "last_check": 0,
+    "last_added_count": 0,
+    "last_added_titles": [],
+    "seen_urls": [],
+}
 
 
 def _fold_vi(s: str) -> str:
@@ -463,6 +477,81 @@ class Store:
             if changed:
                 self._write_settings()
             return {"goal_min": int(self.settings.get("goal_min") or 30), "days": dict(days)}
+
+    # ------------------------------------------------------------------ tự động cập nhật văn bản Đảng · Quốc hội · Chính phủ
+    def get_auto_policy(self) -> dict:
+        with self.lock:
+            raw = dict(DEFAULT_AUTO_POLICY)
+            saved = self.settings.get("auto_policy")
+            if isinstance(saved, dict):
+                raw.update(saved)
+            raw["enabled"] = bool(raw.get("enabled", True))
+            srcs = [s for s in (raw.get("sources") or []) if s in ("party", "na", "gov")]
+            raw["sources"] = srcs if "sources" in (saved or {}) else ["party", "na", "gov"]
+            raw["scope"] = raw.get("scope") if raw.get("scope") in ("full", "official", "all") else "official"
+            raw["interval_hours"] = max(1, min(72, int(raw.get("interval_hours") or 6)))
+            raw["max_per_sync"] = max(1, min(10, int(raw.get("max_per_sync") or 3)))
+            raw["auto_group_series"] = bool(raw.get("auto_group_series", True))
+            raw["auto_doc_count"] = sum(1 for d in self.library.values() if d.get("auto_added"))
+            return raw
+
+    def update_auto_policy(self, patch: dict) -> dict:
+        with self.lock:
+            cur = self.get_auto_policy()
+            cur.pop("auto_doc_count", None)
+            if "enabled" in patch and patch["enabled"] is not None:
+                cur["enabled"] = bool(patch["enabled"])
+            if "sources" in patch and patch["sources"] is not None:
+                cur["sources"] = [s for s in patch["sources"] if s in ("party", "na", "gov")]
+            if "scope" in patch and patch["scope"] in ("full", "official", "all"):
+                cur["scope"] = patch["scope"]
+            if "interval_hours" in patch and patch["interval_hours"] is not None:
+                cur["interval_hours"] = max(1, min(72, int(patch["interval_hours"])))
+            if "max_per_sync" in patch and patch["max_per_sync"] is not None:
+                cur["max_per_sync"] = max(1, min(10, int(patch["max_per_sync"])))
+            if "auto_group_series" in patch and patch["auto_group_series"] is not None:
+                cur["auto_group_series"] = bool(patch["auto_group_series"])
+            self.settings["auto_policy"] = cur
+            self._write_settings()
+            self.urgent = True
+            return self.get_auto_policy()
+
+    def has_policy_doc(self, url: str, title: str, code: str = "") -> bool:
+        """Kiểm tra văn bản này đã từng được nạp vào kho sách chưa (theo URL, số hiệu hoặc tên chuẩn)."""
+        ft = re.sub(r"^toan van:?\s*", "", _fold_vi(title)).strip()
+        code_up = (code or "").strip().upper()
+        with self.lock:
+            cfg = self.settings.get("auto_policy") or {}
+            if url and url in (cfg.get("seen_urls") or []):
+                return True
+            for d in self.library.values():
+                if url and d.get("src_url") == url:
+                    return True
+                if code_up and len(code_up) >= 5 and (d.get("code") or "").upper() == code_up:
+                    return True
+                dt = re.sub(r"^toan van:?\s*", "", _fold_vi(d.get("title") or "")).strip()
+                if ft and dt and (ft == dt or (len(ft) >= 28 and (ft[:48] == dt[:48]))):
+                    return True
+        return False
+
+    def record_auto_policy_sync(self, added_titles: list[str], seen_new_urls: list[str]) -> dict:
+        with self.lock:
+            cur = self.get_auto_policy()
+            cur.pop("auto_doc_count", None)
+            cur["last_check"] = int(time.time() * 1000)
+            cur["last_added_count"] = len(added_titles)
+            if added_titles:
+                cur["last_added_titles"] = (added_titles + list(cur.get("last_added_titles") or []))[:12]
+            seen = list(cur.get("seen_urls") or [])
+            for u in seen_new_urls:
+                if u and u not in seen:
+                    seen.append(u)
+            cur["seen_urls"] = seen[-600:]
+            self.settings["auto_policy"] = cur
+            self._write_settings()
+            if added_titles:
+                self.urgent = True
+            return self.get_auto_policy()
 
     def search_all(self, query: str, max_docs: int = 25, per_doc: int = 8) -> list[dict]:
         """Quét từ khoá (có dấu hoặc không dấu, bỏ qua dấu phẩy/ngoặc giữa câu) xuyên toàn bộ kho sách."""

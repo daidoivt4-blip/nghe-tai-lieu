@@ -1049,7 +1049,7 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
     if sum(len(b.get("text", "")) for b in blocks) < 1600:
         from urllib.parse import urljoin
 
-        att = re.search(r'(?:href|src)=["\']([^"\']+?\.(?:pdf|docx|doc)(?:\?[^"\']*)?)["\']', html, re.I)
+        att = re.search(r'(?:href|src|file)=["\']?([^"\'\s&>]+?\.(?:pdf|docx|doc)(?:\?[^"\'\s&>]*)?)', html, re.I)
         if att:
             att_url = urljoin(url, att.group(1).strip())
             try:
