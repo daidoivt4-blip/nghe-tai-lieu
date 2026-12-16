@@ -35,6 +35,7 @@ const S = Object.assign(
   {
     voice: '', speed: 1, theme: 'auto', fs: 19, mode: 'cont', preferMS: true,
     karaoke: true, naturalPause: true, readFootnotes: false, libShelf: 'all', libSort: 'recent',
+    dualVoice: false, headVoice: '', tone: 'normal', bgSound: 'off', bgVol: 0.14,
   },
   JSON.parse(localStorage.getItem('nt_settings') || '{}')
 );
@@ -321,8 +322,9 @@ const Library = {
     show('library');
     if (location.hash) history.replaceState(null, '', location.pathname);
     MiniPlayer.update();
+    Stats.renderBanner();
     await this.render();
-    if (await Sync.pull()) await this.render();
+    if (await Sync.pull()) { await this.render(); Stats.renderBanner(); }
   },
   matchShelf(d, shelf) {
     if (shelf === 'all') return true;
@@ -743,6 +745,93 @@ function autoPickDeviceVoice() {
 
 /* ============================================================= PLAYER */
 const audio = $('#audio');
+const bgAudio = $('#bg-audio');
+
+/* ---------- Bộ đệm nóng trên máy (bấm ▶ phát ngay ~0,1s kể cả hôm sau mở lại) ---------- */
+const HotCache = {
+  max: 48,
+  keys: JSON.parse(localStorage.getItem('nt_hot_keys') || '[]'),
+  key(docId, voice, tone, i) { return `~hot|${docId}|${voice}|${tone}|${String(i).padStart(6, '0')}`; },
+  async get(docId, voice, tone, i) {
+    if (!DB.db || !docId) return null;
+    try { return await DB.getKey('audio', this.key(docId, voice, tone, i)); } catch (_) { return null; }
+  },
+  async put(docId, voice, tone, i, rec) {
+    if (!DB.db || !docId) return;
+    const k = this.key(docId, voice, tone, i);
+    try {
+      await DB.putKey('audio', k, rec);
+      this.keys = this.keys.filter((x) => x !== k);
+      this.keys.push(k);
+      while (this.keys.length > this.max) {
+        const old = this.keys.shift();
+        if (old) DB.del('audio', old).catch(() => {});
+      }
+      localStorage.setItem('nt_hot_keys', JSON.stringify(this.keys));
+    } catch (_) { /* */ }
+  },
+};
+
+/* ---------- Âm thanh nền tập trung (tự tạo WAV tại chỗ, 0 KB mạng, không chạm AudioContext giọng đọc) ---------- */
+const Ambient = {
+  urls: {},
+  buildWav(kind) {
+    if (this.urls[kind]) return this.urls[kind];
+    const sr = 16000, secs = 10, n = sr * secs, fade = sr;
+    const pcm = new Float32Array(n + fade);
+    let b0 = 0, b1 = 0, b2 = 0, last = 0;
+    for (let i = 0; i < n + fade; i++) {
+      const w = Math.random() * 2 - 1;
+      let sample = 0;
+      if (kind === 'focus') {
+        // Sóng trầm Brown Noise ấm áp giúp tập trung sâu
+        last = (last + 0.035 * w) / 1.035;
+        sample = last * 3.1;
+      } else if (kind === 'rain') {
+        // Mưa rơi nhẹ: tiếng rào rào hồng + hạt mưa lất phất
+        b0 = 0.99 * b0 + w * 0.08; b1 = 0.94 * b1 + w * 0.14; b2 = 0.72 * b2 + w * 0.25;
+        const drop = Math.random() < 0.0025 ? (Math.random() * 0.65) : 0;
+        sample = (b0 + b1 + b2 + drop) * 0.36;
+      } else if (kind === 'stream') {
+        // Suối chảy êm: dải trung điều biến nhịp nước nhẹ nhàng
+        b0 = 0.96 * b0 + w * 0.12;
+        const lfo = 0.72 + 0.28 * Math.sin((2 * Math.PI * i) / (sr * 3.33)) * Math.cos((2 * Math.PI * i) / (sr * 5.0));
+        sample = (b0 * 1.4 + w * 0.08) * lfo * 0.48;
+      }
+      pcm[i] = Math.max(-0.95, Math.min(0.95, sample));
+    }
+    // Trộn mượt 2 đầu vòng lặp để lặp vô tận không có tiếng khấc
+    const buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf);
+    const ws = (o, s) => { for (let k = 0; k < s.length; k++) dv.setUint8(o + k, s.charCodeAt(k)); };
+    ws(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    ws(36, 'data'); dv.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) {
+      let val = pcm[i];
+      if (i < fade) {
+        const a = i / fade;
+        val = pcm[i] * a + pcm[n + i] * (1 - a);
+      }
+      dv.setInt16(44 + i * 2, Math.round(Math.max(-1, Math.min(1, val)) * 28000), true);
+    }
+    const url = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    this.urls[kind] = url;
+    return url;
+  },
+  sync() {
+    if (!bgAudio) return;
+    const kind = S.bgSound || 'off';
+    if (!P.playing || kind === 'off') {
+      if (!bgAudio.paused) bgAudio.pause();
+      return;
+    }
+    const url = this.buildWav(kind);
+    if (bgAudio.src !== url) bgAudio.src = url;
+    bgAudio.volume = clamp(S.bgVol ?? 0.14, 0.02, 0.5);
+    if (bgAudio.paused) bgAudio.play().catch(() => {});
+  },
+};
 
 // WAV im lặng để "mở khoá" âm thanh trên iPhone ngay trong thao tác chạm đầu tiên
 const SILENT_URL = (() => {
@@ -850,22 +939,61 @@ const P = {
     UI.unwordify(); UI.activeEl = null;
     this.segs = []; this.cum = []; this.chapters = []; this.cur = 0; this.loadedIdx = -1; this.words = [];
     this.spoken = new Map(); this.paraKinds = [];
-    this.prevPos = null; clearTimeout(this._backTimer);
+    this.prevPos = null; clearTimeout(this._backTimer); clearTimeout(this._warmTimer);
+    this.setBmOnly(false);
     const bp = $('#btn-backpos'); if (bp) bp.hidden = true;
+  },
+  setBmOnly(on, loop = false) {
+    this.bmOnly = !!on;
+    this.bmLoop = !!loop;
+    const btn = $('#btn-exit-bm');
+    if (btn) {
+      btn.hidden = !this.bmOnly;
+      btn.textContent = `🔖 Đang nghe riêng ${Bookmarks.list().length} đoạn đánh dấu${this.bmLoop ? ' (lặp)' : ''} · Thoát ✕`;
+    }
+  },
+  headingVoice() {
+    const vs = CONFIG.voices || [];
+    if (S.headVoice && vs.some((v) => v.id === S.headVoice)) return S.headVoice;
+    const curV = vs.find((v) => v.id === S.voice);
+    const isFemale = curV ? /nữ|hoaimy|ava|sonia/i.test(curV.name + ' ' + (curV.desc || '')) : true;
+    const want = isFemale ? 'vn:Anh Khôi' : 'vn:Mỹ Duyên';
+    if (vs.some((v) => v.id === want)) return want;
+    return isFemale ? 'vi-VN-NamMinhNeural' : 'vi-VN-HoaiMyNeural';
+  },
+  voiceFor(i) {
+    if (!S.dualVoice || isDevice() || !this.segs[i]) return S.voice;
+    return this.paraKinds[this.segs[i].p] === 'h' ? this.headingVoice() : S.voice;
+  },
+  prewarm(i) {
+    clearTimeout(this._warmTimer);
+    if (isDevice() || !navigator.onLine || !this.segs.length) return;
+    this._warmTimer = setTimeout(() => {
+      if (this.playing || !this.segs.length || isDevice()) return;
+      const a = clamp(i ?? this.cur, 0, this.segs.length - 1);
+      this.fetchAudio(a).catch(() => {});
+      const b = this.nextPlayable(a + 1);
+      if (b >= 0) this.fetchAudio(b).catch(() => {});
+    }, 350);
   },
   isFootnote(i) {
     const s = this.segs[i];
     return !!(s && this.paraKinds[s.p] === 'fn');
   },
+  isPlayable(j) {
+    if (j < 0 || j >= this.segs.length) return false;
+    if (this.bmOnly) return Bookmarks.has(j);
+    return S.readFootnotes || !this.isFootnote(j);
+  },
   nextPlayable(from) {
     for (let j = from; j < this.segs.length; j++) {
-      if (S.readFootnotes || !this.isFootnote(j)) return j;
+      if (this.isPlayable(j)) return j;
     }
     return -1;
   },
   prevPlayable(from) {
     for (let j = from; j >= 0; j--) {
-      if (S.readFootnotes || !this.isFootnote(j)) return j;
+      if (this.isPlayable(j)) return j;
     }
     return -1;
   },
@@ -887,7 +1015,7 @@ const P = {
     this.loadedIdx = -1;
     if (this.chunk) { URL.revokeObjectURL(this.chunk.url); this.chunk = null; }
   },
-  key(i) { return `${S.voice}|${i}`; },
+  key(i) { return `${this.voiceFor(i)}|${S.tone || 'normal'}|${i}`; },
 
   fetchAudio(i) {
     const k = this.key(i);
@@ -895,9 +1023,11 @@ const P = {
     if (hit) return hit.promise;
     const entry = { words: [], parsed: null, ready: false, promise: null };
     const docId = Reader.meta?.id;
+    const voice = this.voiceFor(i);
+    const tone = S.tone || 'normal';
     entry.promise = (async () => {
-      // 1) đã tải về máy -> phát ngay, không cần mạng
-      const off = docId ? await Offline.get(docId, S.voice, i) : null;
+      // 1) đã tải về máy hoặc nằm sẵn trong bộ đệm nóng -> phát tức thì ~0,05s, không cần mạng
+      const off = docId ? (await Offline.get(docId, voice, i)) || (await HotCache.get(docId, voice, tone, i)) : null;
       if (off && off.blob) {
         entry.parsed = MP3.clean(await off.blob.arrayBuffer());
         entry.words = off.words || []; entry.ready = true;
@@ -906,13 +1036,11 @@ const P = {
       let lastErr;
       for (let a = 0; a < 3; a++) {
         try {
-          // lần đầu chỉ nhận giọng Microsoft (tự nhiên); nếu vẫn bận mới cho dùng giọng dự phòng.
-          // Nếu vừa phải dùng dự phòng (Microsoft đang chặn) thì 5 phút tới xin dự phòng luôn để đọc liền mạch.
           const msDown = Date.now() - (this.msDownAt || 0) < 5 * 60000;
           const fallback = !S.preferMS || msDown || a >= 1;
-          const res = await API.req('/api/tts', { json: { text: this.segs[i].t, voice: S.voice, fallback } });
+          const res = await API.req('/api/tts', { json: { text: this.segs[i].t, voice, tone, fallback } });
           const engine = res.headers.get('X-Engine');
-          const nonMs = engine === 'google' || (!S.voice.startsWith('vn:') && (engine === 'vieneu' || engine === 'vieneu-turbo'));
+          const nonMs = engine === 'google' || (!voice.startsWith('vn:') && (engine === 'vieneu' || engine === 'vieneu-turbo'));
           if (nonMs) this.msDownAt = Date.now();
           else if (engine === 'edge' || engine === 'azure') this.msDownAt = 0;
           if (engine === 'google' && !this._fbNotified) {
@@ -920,14 +1048,16 @@ const P = {
             toast('Giọng Microsoft đang bận, tạm dùng giọng Google dự phòng cho vài câu', 4500);
           }
           const blob = await res.blob();
+          const words = parseWords(res);
           entry.parsed = MP3.clean(await blob.arrayBuffer());
-          entry.words = parseWords(res);
+          entry.words = words;
           entry.ready = true;
+          HotCache.put(docId, voice, tone, i, { blob, words });
           return entry;
         } catch (e) {
           lastErr = e;
           if (/đăng nhập/i.test(e.message)) break;
-          if (a === 0) this.msDownAt = Date.now(); // Microsoft từ chối -> thử ngay giọng dự phòng
+          if (a === 0) this.msDownAt = Date.now();
           else await sleep(800 * a);
         }
       }
@@ -940,8 +1070,8 @@ const P = {
   prefetch(i) {
     // dọn bộ nhớ đệm xa vị trí hiện tại
     for (const [k, v] of this.cache) {
-      const idx = +k.split('|')[1];
-      if ((idx < i - 3 || idx > i + 90 || !k.startsWith(S.voice + '|')) && v.ready) this.cache.delete(k);
+      const idx = +k.split('|').pop();
+      if ((idx < i - 3 || idx > i + 90 || k !== this.key(idx)) && v.ready) this.cache.delete(k);
     }
     if (!this.playing || !this.segs.length || isDevice()) return;
     const isVn = (S.voice || '').startsWith('vn:');
@@ -958,11 +1088,13 @@ const P = {
     this._pfTotal = this._pfTotal || 0;
     const myGen = this._pfGen;
     const pickNext = () => {
-      const ahead = (isVn || msDown) ? 28 : 30;
+      const ahead = this.bmOnly ? this.segs.length : ((isVn || msDown) ? 28 : 30);
       const base = this.cur;
       const lim = Math.min(this.segs.length - 1, base + ahead);
+      let picked = 0;
       for (let j = base + 1; j <= lim; j++) {
-        if (!S.readFootnotes && this.isFootnote(j)) continue;
+        if (!this.isPlayable(j)) continue;
+        if (++picked > 28) break;
         if (!this.cache.has(this.key(j))) return j;
       }
       return -1;
@@ -996,7 +1128,7 @@ const P = {
     const parts = [], meta = [], offsets = [], durs = [], words = [], segIds = [];
     let t = 0, j = i;
     while (j < this.segs.length && segIds.length < 45) {
-      if (segIds.length > 0 && !S.readFootnotes && this.isFootnote(j)) { j++; continue; }
+      if (segIds.length > 0 && !this.isPlayable(j)) { j++; continue; }
       const e = this.cache.get(this.key(j));
       if (!e || !e.ready || !e.parsed) break;
       const p = e.parsed;
@@ -1004,7 +1136,7 @@ const P = {
       offsets.push(t); durs.push(p.dur); words.push(e.words || []);
       parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames }); t += p.dur;
       const nxt = this.nextPlayable(j + 1);
-      const gap = nxt >= 0 ? this.gapAfter(j, nxt) : 0;
+      const gap = nxt >= 0 ? (this.bmOnly ? 850 : this.gapAfter(j, nxt)) : 0;
       if (gap > 0) {
         const s = MP3.silence(gap, p.br);
         parts.push(s.bytes); meta.push({ len: s.bytes.length, dur: s.dur, frames: s.frames }); t += s.dur;
@@ -1140,7 +1272,7 @@ const P = {
       let dur = 0, j = i, cnt = 0;
       const minDur = 14 * Math.max(1, S.speed || 1);
       while (j >= 0 && j < this.segs.length && cnt < 5) {
-        if (cnt > 0 && !S.readFootnotes && this.isFootnote(j)) { j++; continue; }
+        if (cnt > 0 && !this.isPlayable(j)) { j++; continue; }
         const e = this.cache.get(this.key(j));
         if (e && e.ready) { dur += e.parsed.dur; cnt++; j++; }
         else if (seekTo === null && ((cnt < 2 && dur < 22) || dur < minDur)) {
@@ -1229,6 +1361,7 @@ const P = {
     if (this.cur >= this.segs.length - 1 && Reader.meta?.finished && this.loadedIdx === -1) this.cur = 0;
     this.playing = true;
     UI.setPlaying(true);
+    Ambient.sync();
     if (!isDevice() && this.loadedIdx === this.cur && audio.src && audio.currentTime > 0 && !audio.ended) {
       audio.playbackRate = S.speed;
       audio.play().catch(() => this.playAt(this.cur));
@@ -1241,6 +1374,8 @@ const P = {
     this.playing = false;
     ++this.token;
     audio.pause();
+    Ambient.sync();
+    Stats.flush();
     if (Device.ok && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
     clearInterval(this._keep);
     if (isDevice()) this.loadedIdx = -1;
@@ -1255,7 +1390,7 @@ const P = {
     if (!keepUndo) this.rememberUndo(this.cur, i);
     this.follow = true;
     if (this.playing) this.playAt(i);
-    else { this.cur = i; this.loadedIdx = -1; UI.highlight(i, true); Reader.savePos(); }
+    else { this.cur = i; this.loadedIdx = -1; UI.highlight(i, true); Reader.savePos(); this.prewarm(i); }
   },
   next() {
     const nxt = this.nextPlayable(this.cur + 1);
@@ -1323,6 +1458,13 @@ const P = {
         } else {
           this.playAt(next);
         }
+        return;
+      }
+      if (this.bmOnly) {
+        const firstBm = Bookmarks.list()[0]?.seg;
+        if (this.bmLoop && firstBm !== undefined) { this.playAt(firstBm); return; }
+        this.pause();
+        toast('Đã nghe hết danh sách các đoạn đánh dấu 🔖');
         return;
       }
       this.pause();
@@ -1402,16 +1544,17 @@ audio.addEventListener('error', () => {
 audio.addEventListener('pause', () => {
   if (P.playing && !audio.ended && audio.src !== SILENT_URL && audio.currentTime > 0 && P.loadedIdx === P.cur
       && audio.currentTime < (P.chunkActive() ? P.chunk.total : (audio.duration || Infinity)) - 0.3) {
-    P.playing = false; ++P.token; UI.setPlaying(false); Reader.savePos(true);
+    P.playing = false; ++P.token; UI.setPlaying(false); Ambient.sync(); Stats.flush(); Reader.savePos(true);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   }
 });
 audio.addEventListener('play', () => {
-  if (!P.playing && audio.src !== SILENT_URL && P.loadedIdx === P.cur) { P.playing = true; UI.setPlaying(true); }
+  if (!P.playing && audio.src !== SILENT_URL && P.loadedIdx === P.cur) { P.playing = true; UI.setPlaying(true); Ambient.sync(); }
 });
 
 setInterval(() => {
   if (P.sleep.mode === 'min') { if (P.playing) P.checkSleep(false); UI.sleepLabel(); }
+  Stats.tick();
 }, 1000);
 
 if ('mediaSession' in navigator) {
@@ -1576,7 +1719,8 @@ const UI = {
   speedLabel() { $('#btn-speed').textContent = `${S.speed}×`; },
   voiceLabel() {
     const v = allVoices().find((x) => x.id === S.voice);
-    $('#voice-label').textContent = v ? v.name.split(' (')[0] : 'Giọng đọc';
+    const main = v ? v.name.split(' (')[0] : 'Giọng đọc';
+    $('#voice-label').textContent = (S.dualVoice && !isDevice()) ? `${main} · 2 giọng` : main;
   },
   modeLabel() {
     const m = MODES.find((x) => x.k === (S.mode || 'cont')) || MODES[0];
@@ -1703,6 +1847,7 @@ const Reader = {
     P.follow = true;
     requestAnimationFrame(() => UI.highlight(P.cur, true));
     UI.mediaSession();
+    P.prewarm(P.cur); // nạp sẵn 2 câu ở vị trí đang đọc để người dùng bấm ▶ phát ngay ~0,1s
   },
   /** Mở lại màn hình đọc của tài liệu đang phát (từ trình phát thu nhỏ). */
   show() {
@@ -1756,6 +1901,10 @@ $('#btn-backpos').onclick = () => {
   $('#btn-backpos').hidden = true;
   P.jump(target, true);
 };
+$('#btn-exit-bm').onclick = () => {
+  P.setBmOnly(false);
+  toast('Đã quay về chế độ đọc toàn bài');
+};
 
 $('#rd-content').addEventListener('click', (e) => {
   const s = e.target.closest('.seg');
@@ -1793,7 +1942,7 @@ seek.addEventListener('change', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { Reader.savePos(true); Sync.flush(true); return; }
+  if (document.hidden) { Reader.savePos(true); Stats.flush(); Sync.flush(true); return; }
   if (P.follow && UI.activeEl && !$('#view-reader').hidden) UI.scrollTo(UI.activeEl);
   if (P.playing) { UI.wordify(P.cur); UI.startKaraoke(); P.prefetch(P.cur); }
   if (!$('#view-library').hidden) Sync.pull().then((ok) => ok && Library.render());
@@ -1943,7 +2092,32 @@ const Bookmarks = {
         </div>
       </div>
       <div class="vgroup">Danh sách đã đánh dấu (${this.list().length})</div>
+      ${this.list().length ? `<div class="row-btns" style="margin-bottom:8px">
+        <button class="btn primary" id="bm-play-all">▶ Nghe riêng ${this.list().length} đoạn này</button>
+        <button class="btn ghost" id="bm-loop-all">🔁 Lặp ôn tập</button>
+        <button class="btn ghost" id="bm-export">📄 Xuất sổ tay</button>
+      </div>` : ''}
       <div id="bm-list" class="search-list">${renderItems()}</div>`);
+    const playAll = body.querySelector('#bm-play-all');
+    if (playAll) playAll.onclick = () => {
+      const first = this.list()[0]?.seg;
+      if (first === undefined) return;
+      Sheet.close();
+      P.setBmOnly(true, false);
+      P.cur = first; P.loadedIdx = -1; P.clearCache();
+      P.play();
+    };
+    const loopAll = body.querySelector('#bm-loop-all');
+    if (loopAll) loopAll.onclick = () => {
+      const first = this.list()[0]?.seg;
+      if (first === undefined) return;
+      Sheet.close();
+      P.setBmOnly(true, true);
+      P.cur = first; P.loadedIdx = -1; P.clearCache();
+      P.play();
+    };
+    const expBtn = body.querySelector('#bm-export');
+    if (expBtn) expBtn.onclick = () => this.exportNotes();
     body.querySelector('#bm-save').onclick = async () => {
       const note = body.querySelector('#bm-note-in').value.trim();
       const bms = this.list().filter((b) => b.seg !== P.cur);
@@ -1975,6 +2149,33 @@ const Bookmarks = {
         P.jump(seg);
       }
     };
+  },
+  exportNotes() {
+    if (!Reader.meta) return;
+    const bms = this.list();
+    if (!bms.length) return toast('Chưa có đoạn đánh dấu nào để xuất');
+    const k = CHARS_PER_SEC;
+    const rows = bms.map((b, idx) => {
+      const c = P.chapterAt(b.seg);
+      const chap = c >= 0 ? P.chapters[c].title : 'Đầu tài liệu';
+      return `<div style="margin:0 0 18px;padding:14px 16px;border-left:4px solid #4f46e5;background:#f8f9fc;border-radius:8px">
+        <div style="font-size:13px;color:#666;font-weight:600;margin-bottom:4px">#${idx + 1} · ${esc(chap)} · Mốc ${fmtClock((P.cum[b.seg] || 0) / k)}</div>
+        ${b.note ? `<div style="font-weight:700;color:#3730a3;margin-bottom:6px">📌 Ghi chú: ${esc(b.note)}</div>` : ''}
+        <div style="font-size:16px;line-height:1.6">"${esc(b.t || P.segs[b.seg]?.t || '')}"</div>
+      </div>`;
+    }).join('');
+    const docHtml = `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Sổ tay ghi chú - ${esc(Reader.meta.title)}</title></head>
+      <body style="max-width:740px;margin:28px auto;padding:0 18px;font-family:'Segoe UI',system-ui,sans-serif;color:#1c1f2e">
+      <h1 style="margin:0 0 6px;font-size:24px">${esc(Reader.meta.title)}</h1>
+      <p style="color:#666;margin:0 0 24px">Sổ tay ${bms.length} đoạn đánh dấu trọng tâm · Xuất ngày ${new Date().toLocaleDateString('vi-VN')}</p>
+      ${rows}</body></html>`;
+    const url = URL.createObjectURL(new Blob([docHtml], { type: 'text/html;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `So-tay-${Reader.meta.title.slice(0, 60).replace(/[\\/:*?"<>|]+/g, '-')}.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast('📄 Đã tải sổ tay ghi chú về máy');
   },
 };
 $('#rd-bm').onclick = () => Bookmarks.open();
@@ -2126,7 +2327,68 @@ function bindVoicePicker(body, after) {
     after && after();
   });
 }
-$('#btn-voice').onclick = () => { const body = Sheet.open('Giọng đọc', voiceOptionsHTML()); bindVoicePicker(body, () => Sheet.close()); };
+function studioVoiceControlsHTML() {
+  const srvVoices = (CONFIG.voices || []).filter((v) => v.lang === 'vi');
+  const hv = P.headingVoice();
+  return `
+    <div class="field"><label>🎙️ Đọc phân vai 2 phát thanh viên (Đề mục & Nội dung)</label>
+      <div class="seg-ctl">
+        <button data-dual="0" class="${S.dualVoice ? '' : 'sel'}">1 giọng chuẩn</button>
+        <button data-dual="1" class="${S.dualVoice ? 'sel' : ''}">2 giọng phân vai</button>
+      </div>
+      <div id="dual-hv-wrap" style="margin-top:8px" ${S.dualVoice ? '' : 'hidden'}>
+        <select id="dual-hv-sel">
+          ${srvVoices.map((v) => `<option value="${esc(v.id)}" ${v.id === hv ? 'selected' : ''}>Giọng xướng đề mục: ${esc(v.name)}</option>`).join('')}
+        </select>
+      </div>
+      <p class="note">Khi bật: một giọng riêng xướng Tên Chương / Câu hỏi / Điều luật, giọng chính đọc nội dung — nhắm mắt vẫn phân biệt rõ từng phần.</p>
+    </div>
+    <div class="field"><label>🎚️ Âm sắc hậu kỳ giọng đọc</label>
+      <div class="seg-ctl">
+        <button data-tone="normal" class="${(S.tone || 'normal') === 'normal' ? 'sel' : ''}">Chuẩn</button>
+        <button data-tone="clear" class="${S.tone === 'clear' ? 'sel' : ''}">Rõ lời (Loa/Ô tô)</button>
+        <button data-tone="warm" class="${S.tone === 'warm' ? 'sel' : ''}">Giọng ấm (Đêm)</button>
+      </div>
+    </div>`;
+}
+function bindStudioVoiceControls(body) {
+  body.addEventListener('click', (e) => {
+    const db = e.target.closest('[data-dual]');
+    if (db) {
+      const on = db.dataset.dual === '1';
+      if (S.dualVoice !== on) {
+        const was = P.playing; if (was) P.pause();
+        S.dualVoice = on; saveSettings(); P.clearCache(); UI.voiceLabel();
+        if (was) P.play(); else P.prewarm(P.cur);
+      }
+      body.querySelectorAll('[data-dual]').forEach((x) => x.classList.toggle('sel', x === db));
+      const wrap = body.querySelector('#dual-hv-wrap'); if (wrap) wrap.hidden = !on;
+      return;
+    }
+    const tb = e.target.closest('[data-tone]');
+    if (tb) {
+      const tone = tb.dataset.tone;
+      if ((S.tone || 'normal') !== tone) {
+        const was = P.playing; if (was) P.pause();
+        S.tone = tone; saveSettings(); P.clearCache();
+        if (was) P.play(); else P.prewarm(P.cur);
+      }
+      body.querySelectorAll('[data-tone]').forEach((x) => x.classList.toggle('sel', x === tb));
+    }
+  });
+  const sel = body.querySelector('#dual-hv-sel');
+  if (sel) sel.onchange = () => {
+    const was = P.playing; if (was) P.pause();
+    S.headVoice = sel.value; saveSettings(); P.clearCache();
+    if (was) P.play(); else P.prewarm(P.cur);
+  };
+}
+
+$('#btn-voice').onclick = () => {
+  const body = Sheet.open('Giọng đọc & Phòng thu', studioVoiceControlsHTML() + voiceOptionsHTML());
+  bindStudioVoiceControls(body);
+  bindVoicePicker(body, () => Sheet.close());
+};
 
 $('#btn-sleep').onclick = () => {
   const opts = [['off', 0, 'Tắt hẹn giờ'], ['min', 10, '10 phút'], ['min', 15, '15 phút'], ['min', 30, '30 phút'],
@@ -2167,6 +2429,18 @@ $('#rd-more').onclick = () => {
       <button class="btn" data-fs="-1">A−</button><button class="btn" data-fs="1">A+</button></div></div>
     <div class="field"><label>Giao diện</label>${themeCtl()}</div>
     <button class="menu-item" id="m-view"><svg><use href="#i-disc"/></svg>${$('#rd-np').hidden ? 'Xem ảnh bìa (chế độ đang nghe)' : 'Xem văn bản'}</button>
+    <div class="field"><label>🌿 Tiếng nền tập trung / thư giãn (không tốn mạng)</label>
+      <div class="seg-ctl">
+        <button data-bg="off" class="${(S.bgSound || 'off') === 'off' ? 'sel' : ''}">Tắt</button>
+        <button data-bg="rain" class="${S.bgSound === 'rain' ? 'sel' : ''}">🌧 Mưa</button>
+        <button data-bg="stream" class="${S.bgSound === 'stream' ? 'sel' : ''}">🏞 Suối</button>
+        <button data-bg="focus" class="${S.bgSound === 'focus' ? 'sel' : ''}">🎧 Trầm</button>
+      </div>
+      <div id="bg-vol-wrap" style="margin-top:8px" ${(S.bgSound || 'off') === 'off' ? 'hidden' : ''}>
+        <input id="bg-vol" type="range" min="3" max="45" step="1" value="${Math.round((S.bgVol ?? 0.14) * 100)}" style="--p:${Math.round(((S.bgVol ?? 0.14) * 100 - 3) / 42 * 100)}%">
+      </div>
+    </div>
+    ${studioVoiceControlsHTML()}
     <div class="field"><label>Ngắt nghỉ tự nhiên (sau tiêu đề, cuối đoạn)</label>
       <div class="seg-ctl"><button data-np="1" class="${S.naturalPause ? 'sel' : ''}">Bật</button><button data-np="0" class="${S.naturalPause ? '' : 'sel'}">Tắt</button></div></div>
     <div class="field"><label>Tô sáng từng chữ khi đọc</label>
@@ -2188,6 +2462,21 @@ $('#rd-more').onclick = () => {
     if (f) { S.fs = clamp(S.fs + +f.dataset.fs, 14, 30); saveSettings(); applyTheme(); }
   });
   bindThemeCtl(body);
+  bindStudioVoiceControls(body);
+  body.addEventListener('click', (e) => {
+    const bg = e.target.closest('[data-bg]');
+    if (!bg) return;
+    S.bgSound = bg.dataset.bg; saveSettings();
+    body.querySelectorAll('[data-bg]').forEach((x) => x.classList.toggle('sel', x === bg));
+    const vw = body.querySelector('#bg-vol-wrap'); if (vw) vw.hidden = S.bgSound === 'off';
+    Ambient.sync();
+  });
+  const bv = body.querySelector('#bg-vol');
+  if (bv) bv.oninput = () => {
+    S.bgVol = +bv.value / 100; saveSettings();
+    bv.style.setProperty('--p', Math.round((+bv.value - 3) / 42 * 100) + '%');
+    if (bgAudio) bgAudio.volume = S.bgVol;
+  };
   body.querySelector('#m-export').onclick = () => Exporter.open();
   body.querySelector('#m-dict').onclick = () => Pronounce.open();
   body.querySelector('#m-view').onclick = () => { Sheet.close(); toggleNowPlaying(); };
@@ -2264,17 +2553,22 @@ const Exporter = {
       const btn = e.target; btn.disabled = true;
       const st = body.querySelector('#ex-status'), msg = st.querySelector('.job-msg'), bar = st.querySelector('i');
       st.hidden = false; msg.textContent = 'Đang chuẩn bị...';
-      // gộp các đoạn thành khối ~1500 ký tự để tạo nhanh hơn
-      const texts = []; let buf = '';
+      // gộp các đoạn thành khối ~1500 ký tự để tạo nhanh hơn (giữ riêng giọng đề mục nếu bật đọc phân vai 2 giọng)
+      const texts = [], voices = []; let buf = '', curV = '';
       for (let i = o.a; i <= o.b; i++) {
+        if (!S.readFootnotes && P.isFootnote(i)) continue;
         const t = P.segs[i].t;
-        if (buf && buf.length + t.length > 1500) { texts.push(buf); buf = ''; }
+        const v = (S.dualVoice && P.paraKinds[P.segs[i].p] === 'h') ? P.headingVoice() : serverVoice();
+        if (buf && (v !== curV || buf.length + t.length > 1500)) { texts.push(buf); voices.push(curV); buf = ''; }
+        curV = v;
         buf += (buf ? (P.segs[i].p !== P.segs[i - 1]?.p ? '\n' : ' ') : '') + t;
       }
-      if (buf) texts.push(buf);
+      if (buf) { texts.push(buf); voices.push(curV); }
       const title = o.k === 'chap' ? `${Reader.meta.title} - ${P.chapters[P.chapterAt(o.a)].title}` : Reader.meta.title;
       try {
-        const { job_id } = await API.json('/api/export', { json: { title, texts, voice: serverVoice(), rate: Math.round((S.speed - 1) * 100) } });
+        const { job_id } = await API.json('/api/export', {
+          json: { title, texts, voices, voice: serverVoice(), tone: S.tone || 'normal', rate: Math.round((S.speed - 1) * 100) },
+        });
         await pollJob(job_id, (j) => { bar.style.width = Math.round(j.progress * 100) + '%'; msg.textContent = j.message; });
         bar.style.width = '100%';
         const url = `/api/export/${job_id}/download?t=${encodeURIComponent(API.token)}`;
@@ -2285,6 +2579,385 @@ const Exporter = {
     };
   },
 };
+
+/* ---------- ✨ AI Tóm tắt chương / toàn bài, Quét nhiều trang sách & Thống kê mục tiêu ---------- */
+const Summarizer = {
+  async open() {
+    if (!Reader.meta || !P.segs.length) return;
+    const c = P.chapterAt(P.cur);
+    let chapStart = 0, chapEnd = P.segs.length - 1, chapTitle = Reader.meta.title;
+    if (c >= 0) {
+      chapStart = P.chapters[c].seg;
+      chapTitle = P.chapters[c].title;
+      const lvl = P.chapters[c].l;
+      for (let k = c + 1; k < P.chapters.length; k++) {
+        if (P.chapters[k].l <= lvl) { chapEnd = P.chapters[k].seg - 1; break; }
+      }
+    }
+    let scope = c >= 0 ? 'chap' : 'all';
+    let lastData = null;
+
+    const body = Sheet.open('✨ Tóm tắt trọng tâm & Ôn tập', `
+      ${c >= 0 ? `<div class="seg-ctl" style="margin-bottom:10px">
+        <button data-sum-sc="chap" class="sel">Phần đang nghe</button>
+        <button data-sum-sc="all">Toàn bộ tài liệu</button>
+      </div>` : ''}
+      <div id="sum-body"><p class="note">Đang phân tích luận điểm và số liệu trọng tâm...</p></div>`);
+
+    const load = async () => {
+      const box = body.querySelector('#sum-body');
+      box.innerHTML = '<p class="note">Đang rút trích luận điểm, số liệu & khung dàn ý...</p>';
+      const a = scope === 'chap' ? chapStart : 0;
+      const b = scope === 'chap' ? chapEnd : P.segs.length - 1;
+      const title = scope === 'chap' ? chapTitle : Reader.meta.title;
+      const segments = [];
+      for (let i = a; i <= b; i++) if (!P.isFootnote(i)) segments.push(P.segs[i].t);
+      const headings = P.chapters.filter((ch) => ch.seg >= a && ch.seg <= b).map((ch) => ch.title);
+      try {
+        lastData = await API.json('/api/summarize', { json: { title, segments: segments.slice(0, 12000), headings: headings.slice(0, 300), max_points: scope === 'chap' ? 6 : 8 } });
+        const d = lastData;
+        box.innerHTML = `
+          <div class="row-btns" style="margin-bottom:10px">
+            <button class="btn primary" id="sum-speak">▶ Nghe bản tóm tắt (~1 phút)</button>
+            <button class="btn ghost" id="sum-save">➕ Lưu vào thư viện</button>
+            <button class="btn ghost" id="sum-copy" style="flex:0 0 auto">📋</button>
+          </div>
+          <p class="note" style="margin:0 0 8px"><b>${esc(d.title)}</b> · Thời lượng bản gốc ~${d.est_read_min} phút</p>
+          ${d.points?.length ? `<div class="sum-sec"><h4>📌 Luận điểm cốt lõi</h4>
+            <ol class="sum-list">${d.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ol></div>` : ''}
+          ${d.metrics?.length ? `<div class="sum-sec"><h4>📊 Con số, chỉ tiêu & mốc thời gian</h4>
+            ${d.metrics.map((m) => `<div class="sum-chip">${esc(m)}</div>`).join('')}</div>` : ''}
+          ${d.outline?.length ? `<div class="sum-sec"><h4>🗂️ Khung dàn ý</h4>
+            <ul class="sum-list">${d.outline.map((h) => `<li>${esc(h)}</li>`).join('')}</ul></div>` : ''}
+          ${d.questions?.length ? `<div class="sum-sec"><h4>🎯 Câu hỏi tự kiểm tra</h4>
+            <ul class="sum-list">${d.questions.map((q) => `<li>${esc(q)}</li>`).join('')}</ul></div>` : ''}`;
+
+        const spBtn = box.querySelector('#sum-speak');
+        if (spBtn) spBtn.onclick = async () => {
+          if (!d.spoken_text) return;
+          P.pauseSilently();
+          if (!previewAudio) { previewAudio = new Audio(); previewAudio.playsInline = true; }
+          if (!previewAudio.paused && previewAudio._sumPlaying) {
+            previewAudio.pause(); previewAudio._sumPlaying = false;
+            spBtn.textContent = '▶ Nghe bản tóm tắt (~1 phút)';
+            return;
+          }
+          try { previewAudio.src = SILENT_URL; const p = previewAudio.play(); p && p.catch(() => {}); } catch (_) { /* */ }
+          spBtn.disabled = true; spBtn.textContent = 'Đang tạo giọng tóm tắt...';
+          try {
+            const chunks = d.spoken_text.match(/.{1,520}(?:[.!?…]|$)/g) || [d.spoken_text.slice(0, 2800)];
+            const parts = [], meta = [];
+            const resArr = await Promise.all(chunks.slice(0, 6).map((txt) =>
+              API.req('/api/tts', { json: { text: txt.trim(), voice: serverVoice(), tone: S.tone || 'normal', fallback: true } }).then((r) => r.arrayBuffer())
+            ));
+            for (const ab of resArr) {
+              const p = MP3.clean(ab);
+              parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames });
+            }
+            parts.unshift(MP3.xing(meta));
+            previewAudio.src = URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' }));
+            previewAudio.playbackRate = S.speed;
+            previewAudio._sumPlaying = true;
+            previewAudio.onended = () => { previewAudio._sumPlaying = false; spBtn.textContent = '▶ Nghe lại bản tóm tắt'; };
+            await previewAudio.play();
+            spBtn.textContent = '⏸ Tạm dừng nghe tóm tắt';
+          } catch (ex) {
+            toast(ex.message);
+            spBtn.textContent = '▶ Nghe bản tóm tắt (~1 phút)';
+          } finally { spBtn.disabled = false; }
+        };
+
+        const svBtn = box.querySelector('#sum-save');
+        if (svBtn) svBtn.onclick = async () => {
+          svBtn.disabled = true;
+          const lines = [
+            d.title,
+            ...(d.points || []).map((p, idx) => `${idx + 1}. ${p}`),
+            ...(d.metrics?.length ? ['Các số liệu và mốc quan trọng:', ...d.metrics] : []),
+          ].join('\n\n');
+          try {
+            const r = await API.json('/api/extract-text', { json: { title: `Tóm tắt: ${d.title}`.slice(0, 200), text: lines } });
+            await Library.saveFromServer(r.meta, r.doc);
+            toast('➕ Đã lưu bản tóm tắt thành 1 bài riêng trong thư viện');
+          } catch (ex) { toast(ex.message); svBtn.disabled = false; }
+        };
+
+        const cpBtn = box.querySelector('#sum-copy');
+        if (cpBtn) cpBtn.onclick = async () => {
+          const txt = [
+            `TÓM TẮT: ${d.title}`,
+            ...(d.points || []).map((p, i) => `${i + 1}. ${p}`),
+            ...(d.metrics?.length ? ['\nSỐ LIỆU & MỐC QUAN TRỌNG:', ...d.metrics.map((m) => `- ${m}`)] : []),
+          ].join('\n');
+          try { await navigator.clipboard.writeText(txt); toast('📋 Đã sao chép bản tóm tắt'); } catch (_) { toast('Không sao chép được'); }
+        };
+      } catch (ex) {
+        box.innerHTML = `<p class="err">Không tạo được tóm tắt: ${esc(ex.message)}</p>`;
+      }
+    };
+
+    body.addEventListener('click', (e) => {
+      const sc = e.target.closest('[data-sum-sc]'); if (!sc) return;
+      scope = sc.dataset.sumSc;
+      body.querySelectorAll('[data-sum-sc]').forEach((x) => x.classList.toggle('sel', x === sc));
+      if (previewAudio) { previewAudio.pause(); previewAudio._sumPlaying = false; }
+      load();
+    });
+    load();
+  },
+};
+$('#rd-sum').onclick = () => Summarizer.open();
+
+const Scanner = {
+  pages: [], // [{blob, url}]
+  async compressImage(file) {
+    // Đổi HEIC/ảnh lớn 48 MP của điện thoại thành JPEG gọn nét <= 2000px (tự xoay đúng chiều EXIF)
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        let w = img.naturalWidth || 1200, h = img.naturalHeight || 1600;
+        const maxSide = 2000;
+        if (Math.max(w, h) > maxSide) { const f = maxSide / Math.max(w, h); w = Math.round(w * f); h = Math.round(h * f); }
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        const g = cv.getContext('2d');
+        g.drawImage(img, 0, 0, w, h);
+        cv.toBlob((blob) => resolve(blob || file), 'image/jpeg', 0.86);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+      img.src = url;
+    });
+  },
+  clear() {
+    for (const p of this.pages) URL.revokeObjectURL(p.url);
+    this.pages = [];
+  },
+  open() {
+    this.clear();
+    const today = new Date().toLocaleDateString('vi-VN');
+    const body = Sheet.open('📷 Chụp nhiều trang sách giấy', `
+      <p class="note" style="margin-top:2px">Chụp liên tiếp từng trang sách/văn bản giấy. Ứng dụng tự làm nét nền giấy và ghép thành 1 cuốn sách có mục lục từng trang.</p>
+      <div class="field">
+        <label>Tên tài liệu</label>
+        <input type="text" id="sc-title" placeholder="Ví dụ: Tài liệu họp ngày ${today}">
+      </div>
+      <div class="row-btns">
+        <label class="btn primary">
+          <svg><use href="#i-camera"/></svg> Chụp trang tiếp
+          <input type="file" id="sc-cam" accept="image/*" capture="environment" hidden>
+        </label>
+        <label class="btn ghost">
+          🖼 Chọn nhiều ảnh
+          <input type="file" id="sc-gal" accept="image/*" multiple hidden>
+        </label>
+      </div>
+      <div id="sc-grid" class="scan-grid"></div>
+      <div id="sc-status" class="job-card" hidden><div class="job-msg"></div><div class="pbar"><i></i></div></div>
+      <button class="btn primary block" id="sc-go" style="margin-top:10px" disabled>✨ Nhận dạng & Ghép thành sách</button>`,
+      () => this.clear());
+
+    const grid = body.querySelector('#sc-grid'), goBtn = body.querySelector('#sc-go');
+    const render = () => {
+      goBtn.disabled = this.pages.length === 0;
+      goBtn.textContent = this.pages.length
+        ? `✨ Nhận dạng & Ghép ${this.pages.length} trang thành sách`
+        : '✨ Nhận dạng & Ghép thành sách';
+      grid.innerHTML = this.pages.map((p, idx) => `
+        <div class="scan-card">
+          <img src="${p.url}" alt="Trang ${idx + 1}">
+          <span class="scan-num">Trang ${idx + 1}</span>
+          <div class="scan-acts">
+            <button type="button" data-sc-mv="${idx}:-1" ${idx === 0 ? 'disabled' : ''}>←</button>
+            <button type="button" data-sc-mv="${idx}:1" ${idx === this.pages.length - 1 ? 'disabled' : ''}>→</button>
+            <button type="button" data-sc-rm="${idx}">✕</button>
+          </div>
+        </div>`).join('');
+    };
+    const addFiles = async (files) => {
+      for (const f of [...files].slice(0, 50 - this.pages.length)) {
+        const blob = await this.compressImage(f);
+        this.pages.push({ blob, url: URL.createObjectURL(blob) });
+        render();
+      }
+    };
+    body.querySelector('#sc-cam').onchange = (e) => { if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''; };
+    body.querySelector('#sc-gal').onchange = (e) => { if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''; };
+    grid.onclick = (e) => {
+      const rm = e.target.closest('[data-sc-rm]');
+      if (rm) {
+        const idx = +rm.dataset.scRm;
+        URL.revokeObjectURL(this.pages[idx].url);
+        this.pages.splice(idx, 1);
+        render();
+        return;
+      }
+      const mv = e.target.closest('[data-sc-mv]');
+      if (mv) {
+        const [idx, dir] = mv.dataset.scMv.split(':').map(Number);
+        const to = idx + dir;
+        if (to >= 0 && to < this.pages.length) {
+          [this.pages[idx], this.pages[to]] = [this.pages[to], this.pages[idx]];
+          render();
+        }
+      }
+    };
+    goBtn.onclick = async () => {
+      if (!this.pages.length) return;
+      goBtn.disabled = true;
+      const st = body.querySelector('#sc-status'), msg = st.querySelector('.job-msg'), bar = st.querySelector('i');
+      st.hidden = false; msg.textContent = 'Đang gửi ảnh trang sách lên máy chủ...';
+      const fd = new FormData();
+      const title = body.querySelector('#sc-title').value.trim() || `Sách chụp (${this.pages.length} trang)`;
+      fd.append('title', title);
+      this.pages.forEach((p, idx) => fd.append('files', p.blob, `page-${idx + 1}.jpg`));
+      try {
+        const { job_id } = await API.json('/api/extract-images', { body: fd });
+        const job = await pollJob(job_id, (j) => { bar.style.width = Math.round(j.progress * 100) + '%'; msg.textContent = j.message; });
+        const id = await Library.saveFromServer(job.result.meta, job.result.doc);
+        Sheet.close();
+        await Library.render();
+        Reader.open(id);
+      } catch (ex) {
+        msg.textContent = '❌ ' + ex.message;
+        goBtn.disabled = false;
+      }
+    };
+  },
+};
+$('#btn-scan').onclick = () => Scanner.open();
+
+const Stats = {
+  data: Object.assign({ goal_min: 30, days: {} }, JSON.parse(localStorage.getItem('nt_stats') || '{}')),
+  unsentSec: 0,
+  todayKey(d = new Date()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  },
+  saveLocal() { localStorage.setItem('nt_stats', JSON.stringify(this.data)); },
+  async pull() {
+    try {
+      const r = await API.json('/api/stats', { noAuthRedirect: true });
+      if (r && r.days) {
+        this.data.goal_min = r.goal_min || this.data.goal_min || 30;
+        for (const [k, v] of Object.entries(r.days)) {
+          this.data.days[k] = Math.max(this.data.days[k] || 0, v || 0);
+        }
+        this.saveLocal();
+        this.renderBanner();
+      }
+    } catch (_) { /* */ }
+  },
+  tick() {
+    const active = P.playing && (isDevice() ? (Device.ok && speechSynthesis.speaking) : (!audio.paused && audio.readyState >= 2 && audio.src !== SILENT_URL));
+    if (!active) return;
+    const day = this.todayKey();
+    this.data.days[day] = (this.data.days[day] || 0) + 1;
+    this.unsentSec++;
+    if (this.unsentSec % 10 === 0) {
+      this.saveLocal();
+      if (!$('#view-library').hidden) this.renderBanner();
+    }
+    if (this.unsentSec >= 30) this.flush();
+  },
+  flush() {
+    if (this.unsentSec <= 0) return;
+    const add = this.unsentSec;
+    this.unsentSec = 0;
+    this.saveLocal();
+    const day = this.todayKey();
+    API.json('/api/stats', { json: { day, add_sec: add }, noAuthRedirect: true }).then((r) => {
+      if (r?.days) {
+        for (const [k, v] of Object.entries(r.days)) this.data.days[k] = Math.max(this.data.days[k] || 0, v || 0);
+        this.saveLocal();
+      }
+    }).catch(() => { this.unsentSec += add; });
+  },
+  streak() {
+    let cnt = 0;
+    const d = new Date();
+    // Tính chuỗi ngày liên tiếp có nghe (>= 1 phút); nếu hôm nay chưa nghe thì vẫn giữ chuỗi từ hôm qua
+    if ((this.data.days[this.todayKey(d)] || 0) < 60) d.setDate(d.getDate() - 1);
+    for (let i = 0; i < 365; i++) {
+      if ((this.data.days[this.todayKey(d)] || 0) >= 60) { cnt++; d.setDate(d.getDate() - 1); }
+      else break;
+    }
+    return cnt;
+  },
+  renderBanner() {
+    const el = $('#goal-bar');
+    if (!el) return;
+    const todaySec = this.data.days[this.todayKey()] || 0;
+    const goalMin = this.data.goal_min || 30;
+    const todayMin = Math.floor(todaySec / 60);
+    const pct = Math.min(100, Math.round((todaySec / (goalMin * 60)) * 100));
+    const st = this.streak();
+    const totalSec = Object.values(this.data.days).reduce((a, b) => a + (b || 0), 0);
+    el.hidden = totalSec === 0 && !DB.db;
+    el.innerHTML = `
+      <div class="goal-top">
+        <span>🎯 Mục tiêu hôm nay: <b>${todayMin} / ${goalMin} phút</b> ${pct >= 100 ? '🎉' : ''}</span>
+        <span class="goal-streak">${st > 0 ? `🔥 ${st} ngày liên tiếp` : '📊 Xem thống kê'}</span>
+      </div>
+      <div class="pbar"><i style="width:${pct}%"></i></div>`;
+  },
+  async open() {
+    await this.pull();
+    const goalMin = this.data.goal_min || 30;
+    const todaySec = this.data.days[this.todayKey()] || 0;
+    const totalSec = Object.values(this.data.days).reduce((a, b) => a + (b || 0), 0);
+    const st = this.streak();
+    const days7 = [];
+    const dow = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(); d.setDate(d.getDate() - i);
+      const k = this.todayKey(d), sec = this.data.days[k] || 0;
+      days7.push({ lbl: i === 0 ? 'Nay' : dow[d.getDay()], min: Math.round(sec / 60), sec });
+    }
+    const maxMin = Math.max(goalMin, ...days7.map((x) => x.min), 10);
+
+    // Dự báo số ngày hoàn thành các sách đang nghe dở
+    const docs = DB.db ? await DB.all('docs') : [];
+    const inProg = docs.filter((d) => !d.finished && (d.chars || 0) > 5000).slice(0, 4);
+    const forecastHtml = inProg.length ? `<div class="sum-sec"><h4>📚 Dự báo hoàn thành (với ${goalMin} phút/ngày)</h4>
+      ${inProg.map((d) => {
+        const doneRatio = d.segCount ? (d.pos || 0) / Math.max(1, d.segCount) : 0;
+        const remMin = Math.max(1, Math.round(((d.chars || 0) * (1 - doneRatio)) / CHARS_PER_SEC / S.speed / 60));
+        const remDays = Math.max(1, Math.ceil(remMin / goalMin));
+        return `<div class="sum-chip"><b>${esc(d.title.slice(0, 70))}</b><br>Còn ~${fmtDur(remMin * 60)} → khoảng <b>${remDays} ngày</b> nữa nghe xong</div>`;
+      }).join('')}</div>` : '';
+
+    const goals = [15, 30, 45, 60, 90];
+    const body = Sheet.open('📊 Thống kê & Mục tiêu đọc sách', `
+      <div class="stat-grid">
+        <div class="stat-box"><b>${Math.floor(todaySec / 60)}′</b><span>Hôm nay</span></div>
+        <div class="stat-box"><b>🔥 ${st}</b><span>Ngày liên tiếp</span></div>
+        <div class="stat-box"><b>${(totalSec / 3600).toFixed(1)}h</b><span>Tổng đã nghe</span></div>
+      </div>
+      <div class="field"><label>7 ngày gần đây (phút)</label>
+        <div class="week-bars">${days7.map((x) => {
+          const h = Math.max(6, Math.round((x.min / maxMin) * 74));
+          return `<div class="w-col"><span class="w-val">${x.min || ''}</span>
+            <div class="w-bar ${x.min >= goalMin ? 'done' : ''}" style="height:${h}px"></div>
+            <span class="w-lbl">${x.lbl}</span></div>`;
+        }).join('')}</div>
+      </div>
+      <div class="field"><label>Đặt mục tiêu nghe mỗi ngày</label>
+        <div class="seg-ctl">${goals.map((g) => `<button data-goal="${g}" class="${g === goalMin ? 'sel' : ''}">${g}′</button>`).join('')}</div>
+      </div>
+      ${forecastHtml}`);
+
+    body.addEventListener('click', async (e) => {
+      const gb = e.target.closest('[data-goal]'); if (!gb) return;
+      const g = +gb.dataset.goal;
+      this.data.goal_min = g; this.saveLocal(); this.renderBanner();
+      body.querySelectorAll('[data-goal]').forEach((x) => x.classList.toggle('sel', x === gb));
+      try { await API.json('/api/stats', { json: { goal_min: g } }); } catch (_) { /* */ }
+      toast(`🎯 Đã đặt mục tiêu ${g} phút/ngày`);
+    });
+  },
+};
+$('#lib-stats').onclick = () => Stats.open();
+$('#goal-bar').onclick = () => Stats.open();
 
 /* ---------- cài đặt chung ---------- */
 let installEvt = null;
@@ -2380,10 +3053,11 @@ $('#lib-settings').onclick = async () => {
   }
   const m = location.hash.match(/^#doc=(.+)$/);
   if (m && DB.db) {
-    if (gotFreshCfg) { await Sync.pull(); await Library.render(); }
+    if (gotFreshCfg) { await Sync.pull(); Stats.pull(); await Library.render(); }
     history.replaceState(null, '', location.pathname); history.pushState({ doc: m[1] }, '', '#doc=' + m[1]);
     return Reader.open(m[1]);
   }
+  Stats.pull();
   await Library.show();
 })();
 

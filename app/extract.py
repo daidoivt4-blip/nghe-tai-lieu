@@ -694,30 +694,77 @@ def extract_fb2(data: bytes, progress: Progress = _noop) -> list[dict]:
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 
 
-def extract_image(data: bytes, progress: Progress = _noop) -> list[dict]:
-    """Ảnh chụp trang sách / tài liệu -> nhận dạng chữ (OCR tiếng Việt)."""
-    if not _tesseract_available():
-        raise ExtractError("Máy chủ chưa có bộ nhận dạng chữ (OCR) để đọc ảnh.")
+def _prepare_scan_png(data: bytes) -> bytes:
+    """Chuẩn bị ảnh chụp trang sách: thu nhỏ hợp lý, chuyển xám và làm nét tương phản nền giấy - chữ."""
     import pymupdf
 
-    progress(0.2, "Đang chuẩn bị ảnh...")
     try:
         pix = pymupdf.Pixmap(data)
     except Exception as e:  # noqa: BLE001
         raise ExtractError("Không mở được ảnh (hỗ trợ JPG, PNG, WEBP, BMP, TIFF).") from e
     if pix.alpha or pix.n > 3:
         pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-    # thu nhỏ ảnh quá lớn (ảnh điện thoại 12-50 MP) để nhận dạng nhanh mà vẫn đủ rõ
     longest = max(pix.width, pix.height)
     if longest > 2400:
         f = 2400 / longest
         pix = pymupdf.Pixmap(pix, int(pix.width * f), int(pix.height * f), None)
     gray = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+    try:
+        import numpy as np
+
+        arr = np.frombuffer(gray.samples, dtype=np.uint8).astype(np.float32)
+        lo, hi = np.percentile(arr, [3, 94])
+        if hi - lo > 25:
+            stretched = np.clip((arr - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+            gray = pymupdf.Pixmap(pymupdf.csGRAY, gray.width, gray.height, stretched.tobytes(), False)
+    except Exception:  # noqa: BLE001
+        pass
+    return gray.tobytes("png")
+
+
+def extract_image(data: bytes, progress: Progress = _noop) -> list[dict]:
+    """Ảnh chụp trang sách / tài liệu -> nhận dạng chữ (OCR tiếng Việt)."""
+    if not _tesseract_available():
+        raise ExtractError("Máy chủ chưa có bộ nhận dạng chữ (OCR) để đọc ảnh.")
+    progress(0.2, "Đang làm nét ảnh trang sách...")
+    png = _prepare_scan_png(data)
     progress(0.4, "Đang nhận dạng chữ trong ảnh (có thể mất 1-3 phút)...")
-    text = _ocr_page(gray.tobytes("png"), "vie+eng", timeout=600)
+    text = _ocr_page(png, "vie+eng", timeout=600)
     blocks = _ocr_text_to_blocks(normalize_text(text))
     if not blocks:
         raise ExtractError("Không nhận ra chữ nào trong ảnh. Hãy chụp rõ, thẳng và đủ sáng.")
+    return blocks
+
+
+def extract_images(images: list[bytes], progress: Progress = _noop) -> list[dict]:
+    """Nhận dạng liên tiếp nhiều ảnh chụp trang sách và ghép thành 1 tài liệu có mục lục từng trang."""
+    if not _tesseract_available():
+        raise ExtractError("Máy chủ chưa có bộ nhận dạng chữ (OCR) để đọc ảnh.")
+    if not images:
+        raise ExtractError("Chưa có ảnh trang sách nào.")
+    total = len(images)
+    blocks: list[dict] = []
+    workers = max(1, min(total, int(os.environ.get("OCR_WORKERS", "2"))))
+    progress(0.05, f"Đang làm nét {total} trang sách chụp...")
+    pngs = [_prepare_scan_png(img) for img in images]
+    done = 0
+    results: dict[int, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(lambda idx=i, b=pngs[i]: (idx, _ocr_page(b, "vie+eng", timeout=600))) for i in range(total)]
+        for fut in futs:
+            idx, txt = fut.result()
+            results[idx] = _ocr_text_to_blocks(normalize_text(txt))
+            done += 1
+            progress(0.1 + 0.88 * done / total, f"Đã nhận dạng trang {done}/{total}...")
+    for i in range(total):
+        page_blocks = results.get(i) or []
+        if not page_blocks:
+            continue
+        if total > 1:
+            blocks.append({"text": f"Trang chụp {i + 1}", "kind": "h", "level": 1})
+        blocks.extend(page_blocks)
+    if not blocks:
+        raise ExtractError("Không nhận ra chữ nào trong các trang đã chụp. Hãy chụp rõ và đủ sáng.")
     return blocks
 
 

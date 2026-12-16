@@ -1,5 +1,5 @@
 // Service worker: lưu giao diện để mở tức thì (kể cả khi mất mạng hoặc máy chủ đang thức dậy). Không lưu dữ liệu API.
-const CACHE = 'nghe-tai-lieu-v7';
+const CACHE = 'nghe-tai-lieu-v8';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

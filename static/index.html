@@ -43,6 +43,9 @@
     <symbol id="i-bookmark" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6 4h12a1 1 0 0 1 1 1v16l-7-4-7 4V5a1 1 0 0 1 1-1Z"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2.6l2.9 5.88 6.49.94-4.7 4.58 1.11 6.46L12 17.4l-5.8 3.06 1.11-6.46-4.7-4.58 6.49-.94L12 2.6Z"/></symbol>
     <symbol id="i-undo" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M9 14L4 9l5-5"/><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 7h3l2-2.5h6L17 7h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.6" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2Zm7 13l1.1 2.9L23 19l-2.9 1.1L19 23l-1.1-2.9L15 19l2.9-1.1L19 15ZM5 15l.9 2.1L8 18l-2.1.9L5 21l-.9-2.1L2 18l2.1-.9L5 15Z"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 20V11m7 9V4m7 16v-7"/></symbol>
   </defs>
 </svg>
 
@@ -64,20 +67,23 @@
 <section id="view-library" class="view" hidden>
   <header class="topbar">
     <div class="brand"><span class="brand-ico"><svg><use href="#i-headphones"/></svg></span>Nghe Tài Liệu</div>
+    <button class="icon-btn" id="lib-stats" aria-label="Thống kê & Mục tiêu"><svg><use href="#i-chart"/></svg></button>
     <button class="icon-btn" id="lib-settings" aria-label="Cài đặt"><svg><use href="#i-gear"/></svg></button>
   </header>
   <main class="lib-main">
     <div class="hero" id="drop-zone">
       <h2>Tải tài liệu lên để nghe</h2>
-      <p class="muted">PDF, Word (.doc, .docx), sách EPUB/FB2, PowerPoint, ảnh chụp trang sách, bài báo từ link — AI đọc giọng tiếng Việt tự nhiên</p>
+      <p class="muted">PDF, Word (.doc, .docx), sách EPUB/FB2, PowerPoint, chụp nhiều trang sách giấy, bài báo từ link — AI đọc giọng tiếng Việt tự nhiên</p>
       <div class="hero-actions">
         <label class="btn primary big">
           <svg><use href="#i-upload"/></svg> Chọn file
           <input id="file-input" type="file" accept=".pdf,.docx,.doc,.rtf,.odt,.pptx,.epub,.fb2,.txt,.md,.html,.htm,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/epub+zip,text/plain,image/*" multiple hidden>
         </label>
+        <button class="btn ghost big" id="btn-scan"><svg><use href="#i-camera"/></svg> Chụp sách</button>
         <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán chữ / link</button>
       </div>
     </div>
+    <div id="goal-bar" class="goal-card" hidden></div>
     <div id="job-list"></div>
     <div class="section-title"><h3>Thư viện tổng hợp</h3><span id="lib-count" class="muted"></span></div>
     <div id="lib-shelves" class="shelves" hidden></div>
@@ -118,6 +124,7 @@
       <div id="rd-title" class="rd-title"></div>
       <div id="rd-chapter" class="rd-chapter"></div>
     </div>
+    <button class="icon-btn" id="rd-sum" aria-label="Tóm tắt AI"><svg><use href="#i-sparkle"/></svg></button>
     <button class="icon-btn" id="rd-search" aria-label="Tìm trong bài"><svg><use href="#i-search"/></svg></button>
     <button class="icon-btn bm-btn" id="rd-bm" aria-label="Đánh dấu đoạn"><svg><use href="#i-bookmark"/></svg><span id="rd-bm-badge" class="bm-cnt" hidden></span></button>
     <button class="icon-btn" id="rd-toc" aria-label="Mục lục"><svg><use href="#i-list"/></svg></button>
@@ -134,6 +141,7 @@
     <div id="np-text" class="np-text"></div>
   </div>
   <div class="float-pills">
+    <button id="btn-exit-bm" class="locate warn" hidden>🔖 Đang nghe riêng đoạn đánh dấu · Thoát ✕</button>
     <button id="btn-backpos" class="locate alt" hidden><svg><use href="#i-undo"/></svg> <span id="backpos-label">Về chỗ cũ</span></button>
     <button id="btn-locate" class="locate" hidden><svg><use href="#i-locate"/></svg> Về chỗ đang đọc</button>
   </div>
@@ -172,6 +180,7 @@
 
 <div id="toast" class="toast" hidden></div>
 <audio id="audio" preload="auto" playsinline></audio>
+<audio id="bg-audio" loop preload="auto" playsinline></audio>
 <script src="app.js"></script>
 </body>
 </html>

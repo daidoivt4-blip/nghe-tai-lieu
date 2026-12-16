@@ -13,14 +13,15 @@ import time
 import uuid
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import tts
-from .extract import ExtractError, _tesseract_available, extract
+from .extract import ExtractError, _tesseract_available, extract, extract_images
 from .store import auto_category, store
+from .summarize import summarize_segments
 from .textproc import build_document
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -126,7 +127,7 @@ async def _warm_vieneu() -> None:
                 await tts._cluster.warm()
             except Exception as e:  # noqa: BLE001
                 log.warning("Không kết nối được cụm VieNeu: %s", e)
-        if tts.VIENEU_ENABLED and os.environ.get("VIENEU_WARMUP", "1") == "1" and (not tts.LOW_MEM or not tts.USE_REMOTE_CLUSTER):
+        if tts.VIENEU_ENABLED and (os.environ.get("VIENEU_WARMUP") == "force" or (not tts.USE_REMOTE_CLUSTER and os.environ.get("VIENEU_WARMUP", "1") == "1")):
             try:
                 await asyncio.to_thread(tts._vieneu_sync, "Xin chào.", tts.VIENEU_PRESETS[0][0])
             except Exception as e:  # noqa: BLE001
@@ -208,6 +209,51 @@ async def extract_file(file: UploadFile = File(...)):
         except Exception as e:  # noqa: BLE001
             log.exception("extract failed")
             job["status"], job["error"] = "error", f"Lỗi xử lý file: {e}"
+
+    asyncio.create_task(run())
+    return {"job_id": job["id"]}
+
+
+@app.post("/api/extract-images", dependencies=[Depends(require_auth)])
+async def extract_multi_images(files: list[UploadFile] = File(...), title: str = Form(default="")):
+    """Nhận nhiều ảnh chụp trang sách từ camera điện thoại và ghép thành 1 cuốn tài liệu duy nhất."""
+    if not files:
+        raise HTTPException(400, "Chưa có ảnh trang sách nào")
+    if len(files) > 50:
+        raise HTTPException(400, "Mỗi lần quét tối đa 50 trang ảnh")
+    raw_pages: list[bytes] = []
+    total_bytes = 0
+    for f in files:
+        b = await f.read()
+        if b:
+            total_bytes += len(b)
+            if total_bytes > MAX_UPLOAD_MB * 1024 * 1024:
+                raise HTTPException(413, f"Tổng dung lượng ảnh quá lớn (tối đa {MAX_UPLOAD_MB} MB)")
+            raw_pages.append(b)
+    if not raw_pages:
+        raise HTTPException(400, "Ảnh rỗng")
+    doc_title = title.strip()[:200] or f"Sách chụp ({len(raw_pages)} trang)"
+    job = _new_job("extract")
+
+    def progress(p: float, msg: str) -> None:
+        job["progress"] = round(min(0.99, max(0.0, p)), 3)
+        job["message"] = msg
+
+    async def run():
+        try:
+            blocks = await asyncio.to_thread(extract_images, raw_pages, progress)
+            progress(0.99, "Đang ghép các trang và lưu vào thư viện...")
+            doc = await asyncio.to_thread(build_document, blocks, doc_title)
+            if not doc["paragraphs"]:
+                raise ExtractError("Không nhận ra chữ nào trong các trang đã chụp.")
+            meta = await asyncio.to_thread(_save_doc, doc, "sach-chup.jpg")
+            job["result"] = {"meta": meta, "doc": doc}
+            job["status"], job["progress"], job["message"] = "done", 1.0, "Xong"
+        except ExtractError as e:
+            job["status"], job["error"] = "error", str(e)
+        except Exception as e:  # noqa: BLE001
+            log.exception("extract-images failed")
+            job["status"], job["error"] = "error", f"Lỗi quét trang sách: {e}"
 
     asyncio.create_task(run())
     return {"job_id": job["id"]}
@@ -337,11 +383,44 @@ async def pronounce_put(body: PronounceIn):
     return {"items": cleaned}
 
 
+class StatsIn(BaseModel):
+    day: str | None = Field(default=None, max_length=12)
+    add_sec: int = Field(default=0, ge=0, le=600)
+    goal_min: int | None = Field(default=None, ge=5, le=480)
+
+
+@app.get("/api/stats", dependencies=[Depends(require_auth)])
+async def stats_get():
+    return store.get_stats()
+
+
+@app.post("/api/stats", dependencies=[Depends(require_auth)])
+async def stats_post(body: StatsIn):
+    return await asyncio.to_thread(store.update_stats, body.day, body.add_sec, body.goal_min)
+
+
+class SummarizeIn(BaseModel):
+    title: str = Field(default="Tài liệu", max_length=300)
+    segments: list[str] = Field(..., max_length=15000)
+    headings: list[str] = Field(default_factory=list, max_length=500)
+    max_points: int = Field(default=6, ge=3, le=10)
+
+
+@app.post("/api/summarize", dependencies=[Depends(require_auth)])
+async def summarize_api(body: SummarizeIn):
+    if not body.segments:
+        raise HTTPException(400, "Không có nội dung để tóm tắt")
+    return await asyncio.to_thread(
+        summarize_segments, body.segments, body.headings, body.title.strip() or "Tài liệu", body.max_points
+    )
+
+
 # ----------------------------------------------------------------------------- TTS
 class TTSIn(BaseModel):
     text: str = Field(..., max_length=3000)
     voice: str = tts.DEFAULT_VOICE
     rate: int = 0  # phần trăm, -50..+100
+    tone: str = "normal"  # 'normal' | 'clear' | 'warm'
     fallback: bool = True  # False = chỉ dùng giọng Microsoft (chất lượng cao), lỗi thì báo để trình duyệt thử lại
 
 
@@ -354,7 +433,7 @@ def _rate_str(r: int) -> str:
 async def speak(body: TTSIn):
     try:
         audio, engine, words = await tts.synthesize(body.text, body.voice, _rate_str(body.rate),
-                                                    allow_fallback=body.fallback, attempts=3)
+                                                    allow_fallback=body.fallback, attempts=3, tone=body.tone)
     except tts.TTSError as e:
         raise HTTPException(503, str(e)) from e
     return Response(content=audio, media_type="audio/mpeg",
@@ -381,8 +460,10 @@ async def speech_text(body: SpeechTextIn):
 class ExportIn(BaseModel):
     title: str = "tai-lieu"
     texts: list[str] = Field(..., max_length=60000)
+    voices: list[str] | None = None
     voice: str = tts.DEFAULT_VOICE
     rate: int = 0
+    tone: str = "normal"
 
 
 def _safe_name(s: str) -> str:
@@ -414,9 +495,10 @@ async def export_mp3(body: ExportIn):
 
             async def one(i: int):
                 nonlocal done
+                v_i = (body.voices[i] if (body.voices and i < len(body.voices) and body.voices[i]) else body.voice)
                 async with sem:
                     # không dùng giọng dự phòng để file MP3 đồng nhất
-                    audio, _, _ = await tts.synthesize(texts[i], body.voice, rate, allow_fallback=False, attempts=8)
+                    audio, _, _ = await tts.synthesize(texts[i], v_i, rate, allow_fallback=False, attempts=8, tone=body.tone)
                 results[i] = audio
                 done += 1
                 job["progress"] = round(done / n * 0.99, 3)

@@ -313,12 +313,40 @@ class Store:
         with self.lock:
             cleaned = speechnorm.set_custom_abbr(mapping)
             self.settings["custom_abbr"] = cleaned
-            tmp = self.settings_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.settings, ensure_ascii=False), "utf-8")
-            tmp.replace(self.settings_path)
-            self.dirty_files.add("settings.json")
+            self._write_settings()
             self.urgent = True
             return cleaned
+
+    def _write_settings(self) -> None:
+        tmp = self.settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.settings, ensure_ascii=False), "utf-8")
+        tmp.replace(self.settings_path)
+        self.dirty_files.add("settings.json")
+
+    def get_stats(self) -> dict:
+        with self.lock:
+            days = self.settings.get("listen_days") or {}
+            goal = int(self.settings.get("goal_min") or 30)
+            return {"goal_min": max(5, min(480, goal)), "days": dict(days)}
+
+    def update_stats(self, day: str | None = None, add_sec: int = 0, goal_min: int | None = None) -> dict:
+        with self.lock:
+            days: dict[str, int] = dict(self.settings.get("listen_days") or {})
+            changed = False
+            if day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and add_sec > 0:
+                days[day] = min(86400, int(days.get(day) or 0) + min(600, int(add_sec)))
+                # Giữ 180 ngày gần nhất để file gọn nhẹ
+                if len(days) > 180:
+                    for old_k in sorted(days.keys())[:-180]:
+                        days.pop(old_k, None)
+                self.settings["listen_days"] = days
+                changed = True
+            if goal_min is not None:
+                self.settings["goal_min"] = max(5, min(480, int(goal_min)))
+                changed = True
+            if changed:
+                self._write_settings()
+            return {"goal_min": int(self.settings.get("goal_min") or 30), "days": dict(days)}
 
     def delete(self, doc_id: str) -> bool:
         with self.lock:

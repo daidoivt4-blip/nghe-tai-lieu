@@ -435,7 +435,30 @@ def _resolve_vieneu_voice(name: str) -> str:
     return VIENEU_LOCAL_PRESETS[0][0]
 
 
-def _to_mp3(wav, sr: int) -> bytes:
+def _apply_tone(wav, tone: str):
+    """Hậu kỳ âm sắc phòng thu ở 24 kHz: 'clear' (rõ lời cho loa ngoài/ô tô) hoặc 'warm' (giọng ấm nghe đêm)."""
+    if tone not in ("clear", "warm") or wav.size < 32:
+        return wav
+    import numpy as np
+
+    k9 = np.ones(9, dtype=np.float32) / 9.0
+    low = np.convolve(wav, k9, mode="same")
+    if tone == "clear":
+        # Giảm ù trầm dưới ~300 Hz, tăng độ nét phụ âm 2-4 kHz và nén mềm để chữ nhỏ vẫn nghe rõ
+        k65 = np.ones(65, dtype=np.float32) / 65.0
+        sub = np.convolve(wav, k65, mode="same")
+        hi = wav - low
+        out = (wav - 0.42 * sub) + 0.55 * hi
+        out = np.tanh(out * 1.45) / float(np.tanh(1.45))
+        return out.astype(np.float32)
+    # 'warm': làm dịu âm xuýt (s, x, ch) và làm dày dải trầm-trung ấm áp
+    k33 = np.ones(33, dtype=np.float32) / 33.0
+    body = np.convolve(wav, k33, mode="same")
+    out = 0.70 * wav + 0.22 * low + 0.16 * body
+    return out.astype(np.float32)
+
+
+def _to_mp3(wav, sr: int, tone: str = "normal") -> bytes:
     """float32 -> MP3 24 kHz mono 48 kbps (chuẩn hoá âm lượng đều giữa các giọng)."""
     import numpy as np
 
@@ -446,9 +469,10 @@ def _to_mp3(wav, sr: int) -> bytes:
         import soxr
 
         wav = soxr.resample(wav, sr, 24000)
+    wav = _apply_tone(wav, tone)
     peak = float(np.abs(wav).max()) if wav.size else 0.0
-    if 0.05 < peak < 0.82:
-        wav = wav * min(1.9, 0.88 / peak)
+    if 0.05 < peak < 0.82 or (tone in ("clear", "warm") and peak > 0.05):
+        wav = wav * min(1.95, 0.89 / peak)
     pcm = (np.clip(wav, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     try:
         import lameenc
@@ -467,7 +491,7 @@ def _to_mp3(wav, sr: int) -> bytes:
         return buf.getvalue()
 
 
-def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0) -> bytes:
+def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0, tone: str = "normal") -> bytes:
     vname = _resolve_vieneu_voice(voice_name)
     with _vieneu_lock:
         m = _vieneu_get()
@@ -479,10 +503,10 @@ def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0) -> bytes:
         sr = getattr(m, "sample_rate", 24000 if VIENEU_MODE == "v3nano" else 48000)
         dur = max(0.1, len(wav) / sr)
         _vieneu_info["last_rtf"] = round((time.time() - t) / dur, 2)
-    return _to_mp3(wav, sr)
+    return _to_mp3(wav, sr, tone)
 
 
-def _wav_bytes_to_mp3(raw: bytes) -> bytes:
+def _wav_bytes_to_mp3(raw: bytes, tone: str = "normal") -> bytes:
     import numpy as np
 
     with wave.open(io.BytesIO(raw), "rb") as wf:
@@ -498,7 +522,7 @@ def _wav_bytes_to_mp3(raw: bytes) -> bytes:
         arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     if ch > 1:
         arr = arr.reshape(-1, ch).mean(axis=1)
-    return _to_mp3(arr, sr)
+    return _to_mp3(arr, sr, tone)
 
 
 # ----------------------------------------------------------------------------- Cụm 14 máy chủ VieNeu v3 Turbo (48 kHz) song song
@@ -616,7 +640,7 @@ class _RemoteVieNeuCluster:
                 return cand
         return None
 
-    async def _call_node(self, node: dict, text: str, matched_voice: str) -> bytes:
+    async def _call_node(self, node: dict, text: str, matched_voice: str, tone: str = "normal") -> bytes:
         import json
 
         t0 = time.time()
@@ -667,7 +691,7 @@ class _RemoteVieNeuCluster:
             dt = (time.time() - t0) / max(1.0, 0.5 + 0.5 * concur)
             node["avg_s"] = 0.65 * node["avg_s"] + 0.35 * dt
             node["ok"] += 1
-            return await asyncio.to_thread(_wav_bytes_to_mp3, raw)
+            return await asyncio.to_thread(_wav_bytes_to_mp3, raw, tone)
         except Exception as exc:
             node["fail"] += 1
             until = time.time() + (35 if node["unlimited"] else 600)
@@ -681,7 +705,7 @@ class _RemoteVieNeuCluster:
         finally:
             node["inflight"] = max(0, node["inflight"] - 1)
 
-    async def synthesize(self, text: str, voice_name: str) -> bytes:
+    async def synthesize(self, text: str, voice_name: str, tone: str = "normal") -> bytes:
         await self.warm()
         now = time.time()
         # Tự động thăm dò lại ở chế độ nền các nút chưa sẵn sàng đã hết thời gian chờ
@@ -713,7 +737,7 @@ class _RemoteVieNeuCluster:
             _, best, mv = candidates[0]
             tried.add(best["url"])
             try:
-                return await self._call_node(best, text, mv)
+                return await self._call_node(best, text, mv, tone)
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 log.warning("Nút %s lỗi (%s), tự chuyển sang nút kế tiếp", best["url"], e)
@@ -772,6 +796,7 @@ async def synthesize(
     pitch: str = "+0Hz",
     allow_fallback: bool = True,
     attempts: int = 3,
+    tone: str = "normal",
 ) -> tuple[bytes, str, list]:
     """Trả về (mp3_bytes, engine, word_timeline)."""
     text = text.strip()
@@ -779,8 +804,10 @@ async def synthesize(
         raise TTSError("Văn bản rỗng")
     if voice not in VOICE_IDS:
         voice = default_voice()
+    if tone not in ("normal", "clear", "warm"):
+        tone = "normal"
     text = prepare(text, voice) or text
-    key = hashlib.sha1(f"{voice}|{rate}|{pitch}|{text}".encode()).hexdigest()
+    key = hashlib.sha1(f"{voice}|{rate}|{pitch}|{tone}|{text}".encode()).hexdigest()
     hit = _cache.get(key)
     if hit:
         return hit[0], "cache", hit[1]
@@ -791,7 +818,7 @@ async def synthesize(
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _inflight_tts[key] = fut
     try:
-        res = await _synthesize_inner(key, text, voice, rate, pitch, allow_fallback, attempts)
+        res = await _synthesize_inner(key, text, voice, rate, pitch, allow_fallback, attempts, tone)
         fut.set_result(res)
         return res
     except BaseException as exc:
@@ -810,15 +837,16 @@ async def _synthesize_inner(
     pitch: str,
     allow_fallback: bool,
     attempts: int,
+    tone: str = "normal",
 ) -> tuple[bytes, str, list]:
 
-    # 1) Giọng VieNeu: ưu tiên cụm 11 máy chủ GPU/2-CPU v3 Turbo song song (nhanh gấp ~8 lần, 48 kHz),
+    # 1) Giọng VieNeu: ưu tiên cụm 14 máy chủ GPU/8-CPU v3 Turbo song song (nhanh gấp ~8 lần, 48 kHz),
     #    tự động dự phòng sang mô hình VieNeu cài sẵn ngay trên máy chủ nếu cụm bận.
     if voice.startswith("vn:"):
         vname = voice[3:]
         if USE_REMOTE_CLUSTER:
             try:
-                data = await _cluster.synthesize(text, vname)
+                data = await _cluster.synthesize(text, vname, tone)
                 _cache.put(key, (data, []))
                 _stats["cluster_ok"] += 1
                 return data, "vieneu-turbo", []
@@ -827,7 +855,7 @@ async def _synthesize_inner(
                 log.warning("Cụm VieNeu không xử lý được (%s), chuyển sang VieNeu nội bộ", e)
         if VIENEU_ENABLED and not _vieneu_info.get("broken"):
             try:
-                data = await asyncio.to_thread(_vieneu_sync, text, vname, _rate_to_speed(rate))
+                data = await asyncio.to_thread(_vieneu_sync, text, vname, _rate_to_speed(rate), tone)
                 _cache.put(key, (data, []))
                 _stats["vieneu_ok"] += 1
                 return data, "vieneu", []
