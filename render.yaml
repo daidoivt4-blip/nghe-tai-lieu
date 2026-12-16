@@ -1,0 +1,19 @@
+# Triển khai lên Render.com (gói miễn phí) — bấm nút Deploy trong README hoặc dùng Blueprint
+services:
+  - type: web
+    name: nghe-tai-lieu
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: APP_PASSWORD
+        sync: false          # Render sẽ hỏi bạn nhập mật khẩu vào web
+      - key: GH_STORE_REPO
+        value: daidoivt4-blip/nghe-tai-lieu-data
+      - key: GH_STORE_TOKEN
+        sync: false          # token GitHub để lưu thư viện bền vững vào kho riêng tư
+      - key: VIENEU
+        value: "0"

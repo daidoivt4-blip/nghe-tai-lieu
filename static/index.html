@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Nghe Tài Liệu</title>
+<meta name="description" content="Tải lên Word, PDF, sách EPUB và nghe AI đọc bằng giọng tiếng Việt tự nhiên.">
+<meta name="theme-color" content="#4f46e5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Nghe Tài Liệu">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Noto+Serif:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.1-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4h3.5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm6.5 0H17a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path fill="currentColor" d="M6 5a1 1 0 0 1 1 1v4.6l10.47-6.3A1 1 0 0 1 19 5.15v13.7a1 1 0 0 1-1.53.85L7 13.4V18a1 1 0 1 1-2 0V6a1 1 0 0 1 1-1Z"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path fill="currentColor" d="M18 5a1 1 0 0 0-1 1v4.6L6.53 4.3A1 1 0 0 0 5 5.15v13.7a1 1 0 0 0 1.53.85L17 13.4V18a1 1 0 1 0 2 0V6a1 1 0 0 0-1-1Z"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path fill="currentColor" d="M12 7a2 2 0 1 1 0-4 2 2 0 0 1 0 4Zm0 7a2 2 0 1 1 0-4 2 2 0 0 1 0 4Zm0 7a2 2 0 1 1 0-4 2 2 0 0 1 0 4Z"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0L7 9m5-5 5 5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 4h6m-6 0a1 1 0 0 0-1 1v1h8V5a1 1 0 0 0-1-1M9 4H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M9 12h6M9 16h4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></symbol>
+    <symbol id="i-locate" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 3v3m0 12v3M3 12h3m12 0h3"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M10 11v6m4-6v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 18v-6a9 9 0 0 1 18 0v6"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3v5ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3v5Z"/></symbol>
+    <symbol id="i-rew" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1M3.5 3.5v4.4h4.4"/><text x="12.3" y="15.6" text-anchor="middle" font-size="8.6" font-weight="700" font-family="Arial, sans-serif" fill="currentColor">10</text></symbol>
+    <symbol id="i-fwd" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1M20.5 3.5v4.4h-4.4"/><text x="11.7" y="15.6" text-anchor="middle" font-size="8.6" font-weight="700" font-family="Arial, sans-serif" fill="currentColor">10</text></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4"/></symbol>
+    <symbol id="i-disc" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+  </defs>
+</svg>
+
+<!-- ============== ĐĂNG NHẬP ============== -->
+<section id="view-login" class="view" hidden>
+  <div class="login-card">
+    <div class="logo-big"><svg><use href="#i-headphones"/></svg></div>
+    <h1>Nghe Tài Liệu</h1>
+    <p class="muted">Nhập mật khẩu để sử dụng</p>
+    <form id="login-form">
+      <input id="login-pw" type="password" autocomplete="current-password" placeholder="Mật khẩu" required>
+      <button class="btn primary block" type="submit">Vào nghe</button>
+      <p id="login-err" class="err" hidden></p>
+    </form>
+  </div>
+</section>
+
+<!-- ============== THƯ VIỆN ============== -->
+<section id="view-library" class="view" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="brand-ico"><svg><use href="#i-headphones"/></svg></span>Nghe Tài Liệu</div>
+    <button class="icon-btn" id="lib-settings" aria-label="Cài đặt"><svg><use href="#i-gear"/></svg></button>
+  </header>
+  <main class="lib-main">
+    <div class="hero" id="drop-zone">
+      <h2>Tải tài liệu lên để nghe</h2>
+      <p class="muted">PDF, Word (.docx), sách EPUB, TXT — AI đọc giọng tiếng Việt tự nhiên</p>
+      <div class="hero-actions">
+        <label class="btn primary big">
+          <svg><use href="#i-upload"/></svg> Chọn file
+          <input id="file-input" type="file" accept=".pdf,.docx,.epub,.txt,.md,.html,.htm,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/epub+zip,text/plain" multiple hidden>
+        </label>
+        <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán văn bản</button>
+      </div>
+    </div>
+    <div id="job-list"></div>
+    <div class="section-title"><h3>Thư viện của bạn</h3><span id="lib-count" class="muted"></span></div>
+    <div id="doc-list" class="doc-list"></div>
+    <div id="lib-empty" class="empty" hidden>
+      <svg><use href="#i-headphones"/></svg>
+      <p>Chưa có tài liệu nào.<br>Bấm <b>Chọn file</b> để thêm tài liệu đầu tiên.</p>
+    </div>
+  </main>
+  <div id="mini" class="mini" hidden>
+    <img id="mini-cover" class="mini-cover" alt="">
+    <div class="mini-info"><div id="mini-title" class="mini-title"></div><div id="mini-sub" class="mini-sub"></div></div>
+    <button class="mini-play" id="mini-play" aria-label="Phát / Tạm dừng">
+      <svg class="ico-play"><use href="#i-play"/></svg><svg class="ico-pause"><use href="#i-pause"/></svg><span class="spinner"></span>
+    </button>
+    <div class="mini-bar"><i id="mini-prog"></i></div>
+  </div>
+</section>
+
+<!-- ============== ĐỌC / NGHE ============== -->
+<section id="view-reader" class="view" hidden>
+  <header class="topbar reader-top">
+    <button class="icon-btn" id="rd-back" aria-label="Quay lại"><svg><use href="#i-back"/></svg></button>
+    <div class="rd-titles">
+      <div id="rd-title" class="rd-title"></div>
+      <div id="rd-chapter" class="rd-chapter"></div>
+    </div>
+    <button class="icon-btn" id="rd-view" aria-label="Ảnh bìa / Văn bản"><svg><use href="#i-disc"/></svg></button>
+    <button class="icon-btn" id="rd-toc" aria-label="Mục lục"><svg><use href="#i-list"/></svg></button>
+    <button class="icon-btn" id="rd-more" aria-label="Thêm"><svg><use href="#i-more"/></svg></button>
+  </header>
+  <main id="rd-scroll" class="rd-scroll">
+    <article id="rd-content" class="rd-content"></article>
+    <div class="rd-end">— Hết tài liệu —</div>
+  </main>
+  <div id="rd-np" class="np" hidden>
+    <img id="np-cover" class="np-cover" alt="">
+    <div id="np-title" class="np-title"></div>
+    <div id="np-chapter" class="np-chapter"></div>
+    <div id="np-text" class="np-text"></div>
+  </div>
+  <button id="btn-locate" class="locate" hidden><svg><use href="#i-locate"/></svg> Về chỗ đang đọc</button>
+  <footer class="player">
+    <div class="seek-wrap">
+      <input id="seek" type="range" min="0" max="0" value="0" step="1" aria-label="Vị trí">
+      <div class="seek-labels"><span id="pos-label">0%</span><span id="seek-tip" class="seek-tip"></span><span id="remain-label"></span></div>
+    </div>
+    <div class="controls">
+      <button class="icon-btn lg" id="btn-rew" aria-label="Tua lùi 10 giây"><svg><use href="#i-rew"/></svg></button>
+      <button class="icon-btn lg" id="btn-prev" aria-label="Câu trước"><svg><use href="#i-prev"/></svg></button>
+      <button class="play-btn" id="btn-play" aria-label="Phát">
+        <svg class="ico-play"><use href="#i-play"/></svg>
+        <svg class="ico-pause"><use href="#i-pause"/></svg>
+        <span class="spinner"></span>
+      </button>
+      <button class="icon-btn lg" id="btn-next" aria-label="Câu sau"><svg><use href="#i-next"/></svg></button>
+      <button class="icon-btn lg" id="btn-fwd" aria-label="Tua tới 10 giây"><svg><use href="#i-fwd"/></svg></button>
+    </div>
+    <div class="sub-controls">
+      <button class="chip" id="btn-speed" aria-label="Tốc độ">1×</button>
+      <button class="chip" id="btn-mode" aria-label="Chế độ nghe"><svg><use href="#i-repeat"/></svg><span id="mode-label">Liên tục</span></button>
+      <button class="chip" id="btn-sleep" aria-label="Hẹn giờ tắt"><svg><use href="#i-moon"/></svg><span id="sleep-label"></span></button>
+      <button class="chip" id="btn-voice" aria-label="Giọng đọc"><svg><use href="#i-headphones"/></svg><span id="voice-label"></span></button>
+    </div>
+  </footer>
+</section>
+
+<!-- ============== BOTTOM SHEET ============== -->
+<div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
+<div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-head"><h3 id="sheet-title"></h3><button class="icon-btn" id="sheet-close" aria-label="Đóng">✕</button></div>
+  <div id="sheet-body" class="sheet-body"></div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<audio id="audio" preload="auto" playsinline></audio>
+<script src="app.js"></script>
+</body>
+</html>

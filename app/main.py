@@ -1,0 +1,392 @@
+"""Web nghe tài liệu: FastAPI backend."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import tts
+from .extract import ExtractError, _tesseract_available, extract
+from .store import store
+from .textproc import build_document
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("app")
+
+VERSION = "1.0.0"
+ROOT = Path(__file__).resolve().parent.parent
+STATIC = ROOT / "static"
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "100"))
+WORK_DIR = Path(tempfile.gettempdir()) / "docnghe"
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Nghe Tài Liệu", version=VERSION, docs_url=None, redoc_url=None)
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    await asyncio.to_thread(store.init)
+    asyncio.create_task(store.sync_loop())
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    await asyncio.to_thread(store.flush)
+
+
+def _new_meta(doc: dict, filename: str) -> dict:
+    ext = (os.path.splitext(filename)[1].lstrip(".") or "text").lower()[:5]
+    now = int(time.time() * 1000)
+    return {
+        "id": uuid.uuid4().hex, "title": doc["title"], "ext": ext, "added": now, "opened": 0,
+        "chars": doc["chars"], "segCount": sum(len(p["s"]) for p in doc["paragraphs"]),
+        "pos": 0, "finished": False, "updated": now,
+    }
+
+
+def _save_doc(doc: dict, filename: str) -> dict:
+    meta = _new_meta(doc, filename)
+    store.add(meta, {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]})
+    return meta
+
+
+# ----------------------------------------------------------------------------- auth
+def _token_for(pw: str) -> str:
+    return hmac.new(pw.encode(), b"nghe-tai-lieu-v1", hashlib.sha256).hexdigest()
+
+
+def require_auth(x_token: str | None = Header(default=None)) -> None:
+    if not APP_PASSWORD:
+        return
+    if not x_token or not hmac.compare_digest(x_token, _token_for(APP_PASSWORD)):
+        raise HTTPException(status_code=401, detail="Cần đăng nhập")
+
+
+class LoginIn(BaseModel):
+    password: str
+
+
+@app.post("/api/login")
+async def login(body: LoginIn):
+    if not APP_PASSWORD:
+        return {"token": ""}
+    if hmac.compare_digest(body.password.strip(), APP_PASSWORD):
+        return {"token": _token_for(APP_PASSWORD)}
+    await asyncio.sleep(1.2)  # chống dò mật khẩu
+    raise HTTPException(status_code=401, detail="Sai mật khẩu")
+
+
+@app.get("/api/config")
+async def config():
+    return {
+        "version": VERSION,
+        "password_required": bool(APP_PASSWORD),
+        "voices": tts.available_voices(),
+        "default_voice": tts.DEFAULT_VOICE,
+        "ocr": _tesseract_available(),
+        "max_upload_mb": MAX_UPLOAD_MB,
+        "sync": True,
+        "persistent": store.persistent,
+    }
+
+
+@app.get("/api/me", dependencies=[Depends(require_auth)])
+async def me():
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "tts": tts.stats(), "vieneu": tts.vieneu_status(), "jobs": len(JOBS)}
+
+
+@app.on_event("startup")
+async def _warm_vieneu() -> None:
+    # nạp sẵn mô hình VieNeu ở chế độ nền để lần nghe đầu không phải chờ lâu
+    if tts.VIENEU_ENABLED and os.environ.get("VIENEU_WARMUP", "1") == "1":
+        async def warm():
+            try:
+                await asyncio.to_thread(tts._vieneu_sync, "Xin chào.", tts.VIENEU_PRESETS[0][0])
+            except Exception as e:  # noqa: BLE001
+                log.warning("Không nạp được VieNeu: %s", e)
+        asyncio.create_task(warm())
+
+
+# ----------------------------------------------------------------------------- jobs
+JOBS: dict[str, dict] = {}
+JOB_TTL = 3 * 3600
+
+
+def _new_job(kind: str) -> dict:
+    _cleanup_jobs()
+    jid = uuid.uuid4().hex
+    job = {"id": jid, "kind": kind, "status": "running", "progress": 0.0, "message": "Đang xử lý...",
+           "created": time.time(), "result": None, "error": None, "file": None}
+    JOBS[jid] = job
+    return job
+
+
+def _cleanup_jobs() -> None:
+    now = time.time()
+    for jid in [k for k, j in JOBS.items() if now - j["created"] > JOB_TTL]:
+        f = JOBS[jid].get("file")
+        if f:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        JOBS.pop(jid, None)
+
+
+def _public(job: dict) -> dict:
+    return {k: job[k] for k in ("id", "kind", "status", "progress", "message", "result", "error")}
+
+
+@app.get("/api/jobs/{jid}", dependencies=[Depends(require_auth)])
+async def job_status(jid: str):
+    job = JOBS.get(jid)
+    if not job:
+        raise HTTPException(404, "Không tìm thấy tác vụ (máy chủ có thể vừa khởi động lại)")
+    return _public(job)
+
+
+# ----------------------------------------------------------------------------- extract
+@app.post("/api/extract", dependencies=[Depends(require_auth)])
+async def extract_file(file: UploadFile = File(...)):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "File rỗng")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"File quá lớn (tối đa {MAX_UPLOAD_MB} MB)")
+    name = file.filename or "tai-lieu"
+    job = _new_job("extract")
+    title = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", os.path.basename(name)).replace("_", " ").strip() or "Tài liệu"
+
+    def progress(p: float, msg: str) -> None:
+        job["progress"] = round(min(0.99, max(0.0, p)), 3)
+        job["message"] = msg
+
+    async def run():
+        try:
+            blocks = await asyncio.to_thread(extract, name, data, progress)
+            doc = await asyncio.to_thread(build_document, blocks, title)
+            if not doc["paragraphs"]:
+                raise ExtractError("Không tìm thấy nội dung chữ nào để đọc.")
+            meta = await asyncio.to_thread(_save_doc, doc, name)
+            job["result"] = {"meta": meta, "doc": doc}
+            job["status"] = "done"
+            job["progress"] = 1.0
+            job["message"] = "Xong"
+        except ExtractError as e:
+            job["status"], job["error"] = "error", str(e)
+        except Exception as e:  # noqa: BLE001
+            log.exception("extract failed")
+            job["status"], job["error"] = "error", f"Lỗi xử lý file: {e}"
+
+    asyncio.create_task(run())
+    return {"job_id": job["id"]}
+
+
+class TextIn(BaseModel):
+    title: str = "Văn bản dán"
+    text: str = Field(..., max_length=3_000_000)
+
+
+@app.post("/api/extract-text", dependencies=[Depends(require_auth)])
+async def extract_text(body: TextIn):
+    from .extract import text_to_blocks
+
+    doc = build_document(text_to_blocks(body.text), body.title.strip() or "Văn bản dán")
+    if not doc["paragraphs"]:
+        raise HTTPException(400, "Không có nội dung để đọc")
+    meta = _save_doc(doc, "van-ban.text")
+    return {"meta": meta, "doc": doc}
+
+
+# ----------------------------------------------------------------------------- thư viện đồng bộ
+@app.get("/api/library", dependencies=[Depends(require_auth)])
+async def library_list():
+    return {"docs": store.list(), "persistent": store.persistent}
+
+
+@app.get("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
+async def library_get(doc_id: str):
+    content = await asyncio.to_thread(store.get_content, doc_id)
+    meta = store.get_meta(doc_id)
+    if content is None or meta is None:
+        raise HTTPException(404, "Tài liệu không còn trên máy chủ")
+    return {"meta": meta, "content": content}
+
+
+class ProgressIn(BaseModel):
+    pos: int | None = None
+    finished: bool | None = None
+    opened: int | None = None
+    title: str | None = Field(default=None, max_length=300)
+    updated: int | None = None
+
+
+@app.put("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
+async def library_update(doc_id: str, body: ProgressIn):
+    meta = store.update(doc_id, body.model_dump())
+    if meta is None:
+        raise HTTPException(404, "Tài liệu không còn trên máy chủ")
+    return meta
+
+
+@app.delete("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
+async def library_delete(doc_id: str):
+    store.delete(doc_id)
+    return {"ok": True}
+
+
+class ImportIn(BaseModel):
+    meta: dict
+    content: dict
+
+
+@app.post("/api/library/import", dependencies=[Depends(require_auth)])
+async def library_import(body: ImportIn):
+    """Đưa tài liệu đang có sẵn trên thiết bị (từ trước khi có đồng bộ) lên máy chủ."""
+    m = body.meta
+    if not m.get("id") or not isinstance(body.content.get("paragraphs"), list):
+        raise HTTPException(400, "Dữ liệu không hợp lệ")
+    if store.get_meta(m["id"]):
+        return store.get_meta(m["id"])
+    content = {"paragraphs": body.content["paragraphs"], "chapters": body.content.get("chapters", [])}
+    return await asyncio.to_thread(store.add, m, content)
+
+
+# ----------------------------------------------------------------------------- TTS
+class TTSIn(BaseModel):
+    text: str = Field(..., max_length=3000)
+    voice: str = tts.DEFAULT_VOICE
+    rate: int = 0  # phần trăm, -50..+100
+    fallback: bool = True  # False = chỉ dùng giọng Microsoft (chất lượng cao), lỗi thì báo để trình duyệt thử lại
+
+
+def _rate_str(r: int) -> str:
+    r = max(-50, min(100, int(r)))
+    return f"{r:+d}%"
+
+
+@app.post("/api/tts", dependencies=[Depends(require_auth)])
+async def speak(body: TTSIn):
+    try:
+        audio, engine, words = await tts.synthesize(body.text, body.voice, _rate_str(body.rate),
+                                                    allow_fallback=body.fallback, attempts=3)
+    except tts.TTSError as e:
+        raise HTTPException(503, str(e)) from e
+    return Response(content=audio, media_type="audio/mpeg",
+                    headers={"X-Engine": engine, "X-Words": json.dumps(words, separators=(",", ":")),
+                             "Access-Control-Expose-Headers": "X-Engine, X-Words",
+                             "Cache-Control": "private, max-age=86400"})
+
+
+# ----------------------------------------------------------------------------- export MP3
+class ExportIn(BaseModel):
+    title: str = "tai-lieu"
+    texts: list[str] = Field(..., max_length=60000)
+    voice: str = tts.DEFAULT_VOICE
+    rate: int = 0
+
+
+def _safe_name(s: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\r\n]+', " ", s).strip()
+    return (s[:80] or "tai-lieu")
+
+
+@app.post("/api/export", dependencies=[Depends(require_auth)])
+async def export_mp3(body: ExportIn):
+    texts = [t.strip() for t in body.texts if t and t.strip()]
+    if not texts:
+        raise HTTPException(400, "Không có nội dung")
+    total_chars = sum(len(t) for t in texts)
+    if total_chars > 2_500_000:
+        raise HTTPException(413, "Nội dung quá dài để xuất 1 lần, hãy xuất theo từng chương.")
+    job = _new_job("export")
+    out = WORK_DIR / f"{job['id']}.mp3"
+    job["file"] = str(out)
+    job["filename"] = _safe_name(body.title) + ".mp3"
+    rate = _rate_str(body.rate)
+
+    async def run():
+        try:
+            n = len(texts)
+            results: dict[int, bytes] = {}
+            next_write = 0
+            done = 0
+            sem = asyncio.Semaphore(2)
+
+            async def one(i: int):
+                nonlocal done
+                async with sem:
+                    # không dùng giọng dự phòng để file MP3 đồng nhất
+                    audio, _, _ = await tts.synthesize(texts[i], body.voice, rate, allow_fallback=False, attempts=8)
+                results[i] = audio
+                done += 1
+                job["progress"] = round(done / n * 0.99, 3)
+                job["message"] = f"Đang tạo âm thanh {done}/{n} đoạn..."
+
+            with open(out, "wb") as f:
+                tasks = [asyncio.create_task(one(i)) for i in range(n)]
+                try:
+                    for t in asyncio.as_completed(tasks):
+                        await t
+                        while next_write in results:
+                            f.write(results.pop(next_write))
+                            next_write += 1
+                except Exception:
+                    for t in tasks:
+                        t.cancel()
+                    raise
+            job["status"], job["progress"], job["message"] = "done", 1.0, "Xong"
+            job["result"] = {"size": out.stat().st_size}
+        except Exception as e:  # noqa: BLE001
+            log.exception("export failed")
+            job["status"], job["error"] = "error", f"Xuất MP3 thất bại: {e}"
+
+    asyncio.create_task(run())
+    return {"job_id": job["id"]}
+
+
+@app.get("/api/export/{jid}/download")
+async def export_download(jid: str, t: str = ""):
+    if APP_PASSWORD and not hmac.compare_digest(t, _token_for(APP_PASSWORD)):
+        raise HTTPException(401, "Cần đăng nhập")
+    job = JOBS.get(jid)
+    if not job or job["status"] != "done" or not job.get("file") or not os.path.exists(job["file"]):
+        raise HTTPException(404, "File không còn, hãy xuất lại")
+    return FileResponse(job["file"], media_type="audio/mpeg", filename=job["filename"])
+
+
+# ----------------------------------------------------------------------------- static
+@app.middleware("http")
+async def no_cache_shell(request: Request, call_next):
+    resp = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.endswith((".html", ".js", ".css", ".webmanifest")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.exception_handler(HTTPException)
+async def http_exc(_req: Request, exc: HTTPException):
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
