@@ -47,8 +47,8 @@ def Path_read(p: str) -> str:
 
 LOW_MEM = _detect_low_mem()
 VIENEU_MODE = os.environ.get("VIENEU_MODE") or ("v3nano" if LOW_MEM else "v3turbo")
-VIENEU_STEPS = int(os.environ.get("VIENEU_STEPS", "12"))
-VIENEU_THREADS = int(os.environ.get("VIENEU_THREADS", "1" if LOW_MEM else "0"))
+VIENEU_STEPS = int(os.environ.get("VIENEU_STEPS", "7" if LOW_MEM else "12"))
+VIENEU_THREADS = int(os.environ.get("VIENEU_THREADS", "2" if LOW_MEM else "0"))
 VIENEU_ENABLED = os.environ.get("VIENEU_DISABLE") != "1" and importlib.util.find_spec("vieneu") is not None
 
 # 11 giọng của bản v3 Nano (nhẹ, chạy trên Cloud Render miễn phí)
@@ -393,7 +393,7 @@ def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0) -> bytes:
         m = _vieneu_get()
         t = time.time()
         if VIENEU_MODE == "v3nano":
-            wav = m.infer(text, voice=vname, steps=VIENEU_STEPS, speed=max(0.6, min(1.8, speed)))
+            wav = m.infer(text, voice=vname, steps=VIENEU_STEPS, sway=-1.0, speed=max(0.6, min(1.8, speed)))
         else:
             wav = m.infer(text, voice=vname)
         sr = getattr(m, "sample_rate", 24000 if VIENEU_MODE == "v3nano" else 48000)
