@@ -135,6 +135,19 @@ def extract_docx(data: bytes, progress: Progress = _noop) -> list[dict]:
 
 # ----------------------------------------------------------------------------- PDF
 _PAGE_NUM = re.compile(r"^\s*(?:trang|page|-|–)?\s*\d{1,4}\s*(?:/\s*\d{1,4})?\s*(?:-|–)?\s*$", re.I)
+_TOC_DOT_LINE = re.compile(r"^(?:.{2,140}?)(?:\s*[.·…_]\s*){4,}\d{1,4}\s*$")
+_FOOTNOTE_START = re.compile(
+    r"^\s*(?:\(\d{1,3}\)|\[\d{1,3}\]|[¹²³⁴⁵⁶⁷⁸⁹⁰]{1,3}|[*†‡]{1,3}"
+    r"|\d{1,3}\s*[.)]\s*(?:Xem|Sđd|Tlđd|Nxb|Dẫn theo|Nguồn|Đảng Cộng sản|Hồ Chí Minh|C\.?\s*Mác|V\.?\s*I\.?\s*Lênin|Văn kiện)"
+    r"|\d{1,2}\s+(?:Xem|Sđd|Tlđd|Dẫn theo|Nguồn)\b)",
+    re.I,
+)
+_INLINE_HEADING_LINE = re.compile(
+    r"^(?:(?:chương|phần|mục|tiểu mục|bài|câu|điều|chuyên đề|chủ đề|quyển|tập|chapter|part|lesson)\s+"
+    r"(?:[0-9]{1,4}[a-z]?|[ivxlc]{1,6}|thứ\s+\S+|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)\b"
+    r"|[IVX]{1,5}\s*[.:\-–—)]\s+[A-ZÀÁẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬĐÈÉẺẼẸÊẾỀỂỄỆÌÍỈĨỊÒÓỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÙÚỦŨỤƯỨỪỬỮỰỲÝỶỸỴ]{2,})",
+    re.I,
+)
 
 
 def _norm_key(s: str) -> str:
@@ -323,9 +336,19 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
                 continue
             if _PAGE_NUM.match(raw):
                 continue
+            if n >= 12 and _TOC_DOT_LINE.match(raw):
+                continue
             # tách block thành đoạn: dòng thụt đầu hoặc dòng trước kết câu và ngắn
             sizes = [l["size"] for l in b["lines"]]
             avg_size = statistics.mean(sizes) if sizes else body_size
+            # chú thích cuối trang (cỡ chữ nhỏ ở vùng cuối trang sách nghiên cứu)
+            if (
+                b["y0"] >= 0.68
+                and avg_size <= body_size * 0.88
+                and (_FOOTNOTE_START.match(raw) or (b["y0"] >= 0.78 and avg_size <= body_size * 0.83 and re.match(r"^\s*\d{1,3}[.)\s]+\S", raw)))
+            ):
+                add_block(raw, "fn", page=pno)
+                continue
             all_bold = all(l["bold"] for l in b["lines"])
             short = len(raw) < 160
             kind, level = "p", 0
@@ -494,9 +517,24 @@ def text_to_blocks(text: str, by_line: bool = False) -> list[dict]:
         lines = [l.strip() for l in p.splitlines() if l.strip()]
         if not lines:
             continue
-        t = " ".join(lines)
-        kind = "h" if (len(t) < 90 and re.match(r"^(chương|phần|mục|bài|điều|chapter|part)\b", t, re.I)) else "p"
-        blocks.append({"text": t, "kind": kind, "level": 1})
+        buf: list[str] = []
+        for ln in lines:
+            if len(ln) <= 200 and _INLINE_HEADING_LINE.match(ln):
+                if buf:
+                    blocks.append({"text": " ".join(buf), "kind": "p", "level": 0})
+                    buf.clear()
+                blocks.append({"text": ln, "kind": "h", "level": 1})
+            elif len(ln) <= 360 and _FOOTNOTE_START.match(ln):
+                if buf:
+                    blocks.append({"text": " ".join(buf), "kind": "p", "level": 0})
+                    buf.clear()
+                blocks.append({"text": ln, "kind": "fn", "level": 0})
+            else:
+                buf.append(ln)
+        if buf:
+            t = " ".join(buf)
+            kind = "h" if (len(t) <= 180 and _INLINE_HEADING_LINE.match(t)) else "p"
+            blocks.append({"text": t, "kind": kind, "level": 1})
     return blocks
 
 
@@ -780,7 +818,17 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
                 para = re.sub(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}", r"\1", para)  # bỏ định dạng markdown
                 para = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", para)       # [chữ](link) -> chữ
                 para = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", para)  # bỏ ký tự thoát markdown "1\."
-                blocks.append({"text": para.replace("\n", " "), "kind": "p"})
+                buf_lines: list[str] = []
+                for ln in (l.strip() for l in para.splitlines() if l.strip()):
+                    if len(ln) <= 200 and _INLINE_HEADING_LINE.match(ln):
+                        if buf_lines:
+                            blocks.append({"text": " ".join(buf_lines), "kind": "p"})
+                            buf_lines.clear()
+                        blocks.append({"text": ln, "kind": "h", "level": 1})
+                    else:
+                        buf_lines.append(ln)
+                if buf_lines:
+                    blocks.append({"text": " ".join(buf_lines), "kind": "p"})
     except ImportError:
         pass
     if not blocks:

@@ -151,6 +151,19 @@ ABBR: dict[str, str] = {
     "BHTN": "bảo hiểm thất nghiệp",
     "NLĐ": "người lao động",
     "GTVT": "giao thông vận tải",
+    "CNTT": "công nghệ thông tin",
+    "BĐS": "bất động sản",
+    "TNHH": "trách nhiệm hữu hạn",
+    "CTCP": "công ty cổ phần",
+    "HĐQT": "Hội đồng quản trị",
+    "LHQ": "Liên hợp quốc",
+    "ĐBSCL": "Đồng bằng sông Cửu Long",
+    "ĐBSH": "Đồng bằng sông Hồng",
+    "TDMNPB": "Trung du và miền núi phía Bắc",
+    "KTĐN": "kinh tế đối ngoại",
+    "TCNH": "tài chính ngân hàng",
+    "TTCK": "thị trường chứng khoán",
+    "FDI": "đầu tư trực tiếp nước ngoài",
     # Loại văn bản, địa danh, học hàm, xuất bản
     "NQ": "Nghị quyết",
     "NĐ": "Nghị định",
@@ -207,6 +220,35 @@ _ABBR_RE = re.compile(
         for k in sorted(ABBR, key=len, reverse=True)
     )
 )
+
+_CUSTOM_ABBR: dict[str, str] = {}
+_CUSTOM_RE: re.Pattern | None = None
+
+
+def set_custom_abbr(mapping: dict[str, str] | None) -> dict[str, str]:
+    """Cập nhật từ điển viết tắt / phát âm riêng của người dùng."""
+    global _CUSTOM_ABBR, _CUSTOM_RE
+    cleaned: dict[str, str] = {}
+    for k, v in (mapping or {}).items():
+        kk = str(k).strip()[:60]
+        vv = str(v).strip()[:160]
+        if kk and vv:
+            cleaned[kk] = vv
+    _CUSTOM_ABBR = cleaned
+    if cleaned:
+        _CUSTOM_RE = re.compile(
+            "|".join(
+                rf"(?<![{_WORD}]){re.escape(k)}" + (rf"(?![{_WORD}])" if k[-1].isalnum() else "")
+                for k in sorted(cleaned, key=len, reverse=True)
+            )
+        )
+    else:
+        _CUSTOM_RE = None
+    return dict(_CUSTOM_ABBR)
+
+
+def get_custom_abbr() -> dict[str, str]:
+    return dict(_CUSTOM_ABBR)
 
 # Viết tắt ngắn 2 chữ (XH, KT, NN, NS) — chỉ mở rộng khi đi cùng từ ngữ cảnh rõ nghĩa
 _CTX_SHORT: list[tuple[re.Pattern, str]] = [
@@ -351,6 +393,8 @@ def _sentence_case(s: str) -> str:
 
 def normalize_for_speech(text: str, lang: str = "vi") -> str:
     s = text
+    if _CUSTOM_RE is not None:
+        s = _CUSTOM_RE.sub(lambda m: _CUSTOM_ABBR.get(m.group(0), m.group(0)), s)
     s = _SYMBOLS.sub(", ", s)
     s = _PIPES.sub("; ", s)
     if lang != "vi":

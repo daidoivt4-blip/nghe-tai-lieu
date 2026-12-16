@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import tts
 from .extract import ExtractError, _tesseract_available, extract
-from .store import store
+from .store import auto_category, store
 from .textproc import build_document
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -46,6 +46,8 @@ async def _startup() -> None:
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     await asyncio.to_thread(store.flush)
+    if tts._cluster._sess and not tts._cluster._sess.closed:
+        await tts._cluster._sess.close()
 
 
 def _new_meta(doc: dict, filename: str) -> dict:
@@ -55,6 +57,7 @@ def _new_meta(doc: dict, filename: str) -> dict:
         "id": uuid.uuid4().hex, "title": doc["title"], "ext": ext, "added": now, "opened": 0,
         "chars": doc["chars"], "segCount": sum(len(p["s"]) for p in doc["paragraphs"]),
         "pos": 0, "finished": False, "updated": now,
+        "cat": auto_category(doc["title"], ext, doc["chars"]), "fav": False, "bookmarks": [],
     }
 
 
@@ -279,6 +282,9 @@ class ProgressIn(BaseModel):
     finished: bool | None = None
     opened: int | None = None
     title: str | None = Field(default=None, max_length=300)
+    cat: str | None = Field(default=None, max_length=24)
+    fav: bool | None = None
+    bookmarks: list[dict] | None = None
     updated: int | None = None
 
 
@@ -311,6 +317,24 @@ async def library_import(body: ImportIn):
         return store.get_meta(m["id"])
     content = {"paragraphs": body.content["paragraphs"], "chapters": body.content.get("chapters", [])}
     return await asyncio.to_thread(store.add, m, content)
+
+
+class PronounceIn(BaseModel):
+    items: dict[str, str] = Field(default_factory=dict)
+
+
+@app.get("/api/pronounce", dependencies=[Depends(require_auth)])
+async def pronounce_get():
+    return {"items": store.get_pronounce()}
+
+
+@app.put("/api/pronounce", dependencies=[Depends(require_auth)])
+async def pronounce_put(body: PronounceIn):
+    if len(body.items) > 500:
+        raise HTTPException(400, "Tối đa 500 mục từ điển riêng")
+    cleaned = await asyncio.to_thread(store.set_pronounce, body.items)
+    tts.clear_cache()
+    return {"items": cleaned}
 
 
 # ----------------------------------------------------------------------------- TTS

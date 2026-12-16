@@ -182,6 +182,11 @@ class _LRU:
 
 
 _cache = _LRU()
+
+
+def clear_cache() -> None:
+    _cache.data.clear()
+    _cache.size = 0
 _stats = {
     "cluster_ok": 0, "cluster_fail": 0, "vieneu_ok": 0, "vieneu_fail": 0,
     "edge_ok": 0, "edge_fail": 0, "azure_ok": 0, "azure_fail": 0,

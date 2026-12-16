@@ -148,43 +148,81 @@ def make_segments(paragraph: str, target: int = 300, hard_limit: int = 600) -> l
 
 
 _MAJOR_HEADING = re.compile(
-    r"^(câu|chương|phần|bài|chuyên đề|chủ đề|chapter|part|lesson)\s+([0-9]{1,3}|[ivxlc]{1,6})\s*[:.\-–—)]",
+    r"^(câu|chương|phần|bài|chuyên đề|chủ đề|quyển|tập|chapter|part|lesson)\s+"
+    r"([0-9]{1,3}|[ivxlc]{1,6}|thứ\s+\S+|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)(?:\b|\s*[:.\-–—)])",
+    re.I,
+)
+# Đề mục La Mã in hoa trong Nghị quyết / Kế hoạch / Báo cáo: "I. QUAN ĐIỂM CHỈ ĐẠO", "II. MỤC TIÊU"
+_ROMAN_UPPER_HEADING = re.compile(
+    r"^[IVX]{1,5}\s*[.:\-–—)]\s+[A-ZÀÁẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬĐÈÉẺẼẸÊẾỀỂỄỆÌÍỈĨỊÒÓỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÙÚỦŨỤƯỨỪỬỮỰỲÝỶỸỴ]"
+    r"[A-ZÀÁẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬĐÈÉẺẼẸÊẾỀỂỄỆÌÍỈĨỊÒÓỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÙÚỦŨỤƯỨỪỬỮỰỲÝỶỸỴ0-9\s,;/\-–—()\"'“”]{2,}$"
+)
+_SECT_HEADING = re.compile(r"^(mục|tiểu mục)\s+([0-9]{1,3}|[ivxlc]{1,6})(?:\b|\s*[:.\-–—)])", re.I)
+_DIEU_HEADING = re.compile(r"^điều\s+([0-9]{1,4}[a-z]?)\s*[.:\-–—]\s*\S", re.I)
+_FOOTNOTE_LINE = re.compile(
+    r"^(?:[¹²³⁴⁵⁶⁷⁸⁹⁰]{1,3}\s*\S|(?:\(\d{1,2}\)|\[\d{1,2}\]|\d{1,2}[.)])\s*(?:Xem|Sđd|Tlđd|Dẫn theo|Nguồn)\b)",
     re.I,
 )
 
 
-def build_document(blocks: list[dict], title: str) -> dict:
-    """blocks: [{"text": str, "kind": "h"|"p", "level": int}] -> cấu trúc tài liệu gửi về trình duyệt.
+def _is_short_heading_line(text: str, max_len: int = 220) -> bool:
+    if len(text) > max_len:
+        return False
+    # Không biến cả đoạn văn dài nhiều câu thành tiêu đề nếu dòng "Điều 1. Tên điều. Nội dung..." dính liền nhau
+    sents = split_sentences(text)
+    if len(sents) >= 3:
+        return False
+    if len(sents) == 2 and not re.match(r"^(?:(?:câu|chương|phần|mục|tiểu mục|bài|điều)\s+\S+|[IVX]{1,5})\s*[.:]$", sents[0], re.I):
+        return False
+    return True
 
-    Trả về {title, paragraphs:[{k, s:[seg...]}], chapters:[{title, p}], chars}
+
+def build_document(blocks: list[dict], title: str) -> dict:
+    """blocks: [{"text": str, "kind": "h"|"p"|"fn", "level": int}] -> cấu trúc tài liệu gửi về trình duyệt.
+
+    Trả về {title, paragraphs:[{k, s:[seg...]}], chapters:[{title, p, l}], chars}
     """
     paragraphs: list[dict] = []
     chapters: list[dict] = []
     total = 0
     prev_text = None
     major_seen = False
+    sect_seen = False
     for b in blocks:
-        text = clean_paragraph(b.get("text", ""))
+        raw_text = normalize_text(b.get("text", "")).strip()
+        is_bullet = bool(_BULLETS.match(raw_text))
+        text = clean_paragraph(raw_text)
         if is_noise(text):
             continue
         if text == prev_text and len(text) < 80:
             continue  # trùng lặp liền kề (tiêu đề chạy lặp)
         prev_text = text
         kind = b.get("kind", "p")
+        if kind == "fn" or (kind == "p" and len(text) < 380 and _FOOTNOTE_LINE.match(raw_text)):
+            segs = make_segments(text)
+            if segs:
+                paragraphs.append({"k": "fn", "s": segs})
+            continue
         if kind == "h" and len(text) > 300:
             kind = "p"
-        # "CÂU 1: ...", "CHƯƠNG II. ...", "Phần 3 - ..." -> tiêu đề cấp cao nhất
-        if len(text) <= 300 and _MAJOR_HEADING.match(text):
-            kind = "h"
-            b = dict(b, level=1)
+        level = int(b.get("level", 1) or 1)
+        # 1) "CÂU 1: ...", "CHƯƠNG II. ...", "Phần thứ nhất", hoặc "I. QUAN ĐIỂM CHỈ ĐẠO" -> cấp 1
+        if not is_bullet and _is_short_heading_line(text, 260) and (_MAJOR_HEADING.match(text) or _ROMAN_UPPER_HEADING.match(text)):
+            kind, level = "h", 1
             major_seen = True
-        elif kind == "h" and int(b.get("level", 1) or 1) <= 1 and major_seen:
-            b = dict(b, level=2)  # các tiêu đề khác nằm dưới "Câu/Chương"
+        # 2) "Mục 1. ..." -> cấp 2 (hoặc cấp 1 nếu chưa có Chương/Phần)
+        elif not is_bullet and _is_short_heading_line(text, 220) and _SECT_HEADING.match(text):
+            kind, level = "h", (2 if major_seen else 1)
+            sect_seen = True
+        # 3) "Điều 1. Phạm vi điều chỉnh" trong Luật / Nghị định / Quyết định
+        elif not is_bullet and _is_short_heading_line(text, 220) and _DIEU_HEADING.match(text):
+            kind, level = "h", (3 if (major_seen and sect_seen) else (2 if (major_seen or sect_seen) else 1))
+        elif kind == "h" and level <= 1 and major_seen:
+            level = 2  # các tiêu đề khác nằm dưới "Câu/Chương"
         segs = make_segments(text)
         if not segs:
             continue
         if kind == "h":
-            level = int(b.get("level", 1) or 1)
             chapters.append({"title": text[:120], "p": len(paragraphs), "l": level})
             paragraphs.append({"k": "h", "l": level, "s": segs})
         else:

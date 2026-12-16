@@ -39,6 +39,10 @@
     <symbol id="i-fwd" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1M20.5 3.5v4.4h-4.4"/><text x="11.7" y="15.6" text-anchor="middle" font-size="8.6" font-weight="700" font-family="Arial, sans-serif" fill="currentColor">10</text></symbol>
     <symbol id="i-repeat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4"/></symbol>
     <symbol id="i-disc" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M20 20l-3.8-3.8"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6 4h12a1 1 0 0 1 1 1v16l-7-4-7 4V5a1 1 0 0 1 1-1Z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2.6l2.9 5.88 6.49.94-4.7 4.58 1.11 6.46L12 17.4l-5.8 3.06 1.11-6.46-4.7-4.58 6.49-.94L12 2.6Z"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M9 14L4 9l5-5"/><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12"/></symbol>
   </defs>
 </svg>
 
@@ -75,7 +79,21 @@
       </div>
     </div>
     <div id="job-list"></div>
-    <div class="section-title"><h3>Thư viện của bạn</h3><span id="lib-count" class="muted"></span></div>
+    <div class="section-title"><h3>Thư viện tổng hợp</h3><span id="lib-count" class="muted"></span></div>
+    <div id="lib-shelves" class="shelves" hidden></div>
+    <div id="lib-toolbar" class="lib-toolbar" hidden>
+      <div class="search-box">
+        <svg><use href="#i-search"/></svg>
+        <input id="lib-q" type="text" placeholder="Tìm theo tên tài liệu, chủ đề..." autocomplete="off">
+        <button id="lib-q-clear" class="q-clear" type="button" hidden aria-label="Xoá tìm kiếm">✕</button>
+      </div>
+      <select id="lib-sort" class="lib-sort" aria-label="Sắp xếp">
+        <option value="recent">Mới nghe</option>
+        <option value="added">Mới thêm</option>
+        <option value="title">Tên A–Z</option>
+        <option value="len">Thời lượng</option>
+      </select>
+    </div>
     <div id="doc-list" class="doc-list"></div>
     <div id="lib-empty" class="empty" hidden>
       <svg><use href="#i-headphones"/></svg>
@@ -100,7 +118,8 @@
       <div id="rd-title" class="rd-title"></div>
       <div id="rd-chapter" class="rd-chapter"></div>
     </div>
-    <button class="icon-btn" id="rd-view" aria-label="Ảnh bìa / Văn bản"><svg><use href="#i-disc"/></svg></button>
+    <button class="icon-btn" id="rd-search" aria-label="Tìm trong bài"><svg><use href="#i-search"/></svg></button>
+    <button class="icon-btn bm-btn" id="rd-bm" aria-label="Đánh dấu đoạn"><svg><use href="#i-bookmark"/></svg><span id="rd-bm-badge" class="bm-cnt" hidden></span></button>
     <button class="icon-btn" id="rd-toc" aria-label="Mục lục"><svg><use href="#i-list"/></svg></button>
     <button class="icon-btn" id="rd-more" aria-label="Thêm"><svg><use href="#i-more"/></svg></button>
   </header>
@@ -114,7 +133,10 @@
     <div id="np-chapter" class="np-chapter"></div>
     <div id="np-text" class="np-text"></div>
   </div>
-  <button id="btn-locate" class="locate" hidden><svg><use href="#i-locate"/></svg> Về chỗ đang đọc</button>
+  <div class="float-pills">
+    <button id="btn-backpos" class="locate alt" hidden><svg><use href="#i-undo"/></svg> <span id="backpos-label">Về chỗ cũ</span></button>
+    <button id="btn-locate" class="locate" hidden><svg><use href="#i-locate"/></svg> Về chỗ đang đọc</button>
+  </div>
   <footer class="player">
     <div class="seek-wrap">
       <input id="seek" type="range" min="0" max="0" value="0" step="1" aria-label="Vị trí">

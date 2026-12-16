@@ -10,9 +10,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
+
+from . import speechnorm
 
 log = logging.getLogger("store")
 
@@ -107,7 +111,73 @@ class _GitHubBackend:
             raise RuntimeError(f"GitHub {st}: {resp[:200]!r}")
         self.shas.pop(rpath, None)
 
-META_FIELDS = ("id", "title", "ext", "added", "chars", "segCount", "pos", "finished", "updated", "opened")
+META_FIELDS = (
+    "id", "title", "ext", "added", "chars", "segCount", "pos", "finished",
+    "updated", "opened", "cat", "fav", "bookmarks",
+)
+
+_LAW_RE = re.compile(
+    r"\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|nq[-/]|nđ[-/]|qđ[-/]|tt[-/])\b",
+    re.I,
+)
+_STUDY_RE = re.compile(
+    r"\b(ôn thi|ôn tập|câu hỏi|bộ\s*\d+\s*câu|đề cương|bài giảng|giáo trình|chuyên đề|bài tập|trắc nghiệm|lý luận|tài liệu học)\b",
+    re.I,
+)
+_BOOK_RE = re.compile(r"\b(sách|tiểu thuyết|truyện|hồi ký|tuyển tập|tập\s+\d)\b", re.I)
+
+
+_LAW_FOLD_RE = re.compile(
+    r"\b(nghi quyet|nghi dinh|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che)\b",
+    re.I,
+)
+_STUDY_FOLD_RE = re.compile(
+    r"\b(on thi|on tap|cau hoi|bo\s*\d+\s*cau|de cuong|bai giang|giao trinh|chuyen de|bai tap|trac nghiem)\b",
+    re.I,
+)
+
+
+def _fold_vi(s: str) -> str:
+    nfd = unicodedata.normalize("NFD", s or "")
+    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("đ", "d").replace("Đ", "d").lower()
+
+
+def auto_category(title: str, ext: str = "", chars: int = 0) -> str:
+    t = (title or "").strip()
+    ft = _fold_vi(t)
+    e = (ext or "").lower().lstrip(".")
+    if _LAW_RE.search(t) or _LAW_FOLD_RE.search(ft):
+        return "law"
+    if _STUDY_RE.search(t) or _STUDY_FOLD_RE.search(ft):
+        return "study"
+    if e in ("epub", "fb2") or chars >= 120_000 or _BOOK_RE.search(t):
+        return "book"
+    return "article"
+
+
+def _clean_bookmarks(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[int] = set()
+    for item in raw[:200]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            seg = max(0, int(item.get("seg", 0)))
+        except (TypeError, ValueError):
+            continue
+        if seg in seen:
+            continue
+        seen.add(seg)
+        out.append({
+            "seg": seg,
+            "note": str(item.get("note") or "").strip()[:240],
+            "t": str(item.get("t") or "").strip()[:240],
+            "at": int(item.get("at") or int(time.time() * 1000)),
+        })
+    out.sort(key=lambda x: x["seg"])
+    return out
 
 
 class Store:
@@ -115,8 +185,10 @@ class Store:
         self.lock = threading.RLock()
         self.docs_dir = DATA_DIR / "docs"
         self.lib_path = DATA_DIR / "library.json"
+        self.settings_path = DATA_DIR / "settings.json"
         self.library: dict[str, dict] = {}
-        self.dirty_files: set[str] = set()     # đường dẫn tương đối cần đẩy lên HF
+        self.settings: dict = {"custom_abbr": {}}
+        self.dirty_files: set[str] = set()     # đường dẫn tương đối cần đẩy lên kho từ xa
         self.deleted_files: set[str] = set()
         self.urgent = False
         self.last_push = 0.0
@@ -132,6 +204,7 @@ class Store:
                 st, _ = gh._req("GET", "")
                 if st in (200, 404):  # 404 = kho rỗng
                     gh.download("library.json", self.lib_path)
+                    gh.download("settings.json", self.settings_path)
                     self.gh, self.remote_ok = gh, True
                     log.info("Đã kết nối kho GitHub %s", GH_REPO)
                 else:
@@ -152,9 +225,22 @@ class Store:
         if self.lib_path.exists():
             try:
                 data = json.loads(self.lib_path.read_text("utf-8"))
-                self.library = {d["id"]: d for d in data.get("docs", []) if "id" in d}
+                for d in data.get("docs", []):
+                    if "id" not in d:
+                        continue
+                    if not d.get("cat"):
+                        d["cat"] = auto_category(d.get("title", ""), d.get("ext", ""), int(d.get("chars") or 0))
+                    d["fav"] = bool(d.get("fav", False))
+                    d["bookmarks"] = _clean_bookmarks(d.get("bookmarks"))
+                    self.library[d["id"]] = d
             except Exception as e:  # noqa: BLE001
                 log.error("library.json lỗi: %s", e)
+        if self.settings_path.exists():
+            try:
+                self.settings = json.loads(self.settings_path.read_text("utf-8")) or {}
+            except Exception as e:  # noqa: BLE001
+                log.error("settings.json lỗi: %s", e)
+        speechnorm.set_custom_abbr(self.settings.get("custom_abbr") or {})
         log.info("Thư viện: %d tài liệu (%s)", len(self.library), DATA_DIR)
 
     @property
@@ -189,6 +275,10 @@ class Store:
     def add(self, meta: dict, content: dict) -> dict:
         meta = {k: meta.get(k) for k in META_FIELDS}
         meta["updated"] = meta.get("updated") or int(time.time() * 1000)
+        if not meta.get("cat"):
+            meta["cat"] = auto_category(meta.get("title", ""), meta.get("ext", ""), int(meta.get("chars") or 0))
+        meta["fav"] = bool(meta.get("fav", False))
+        meta["bookmarks"] = _clean_bookmarks(meta.get("bookmarks"))
         with self.lock:
             p = self.docs_dir / f"{_safe(meta['id'])}.json"
             p.write_text(json.dumps(content, ensure_ascii=False, separators=(",", ":")), "utf-8")
@@ -207,12 +297,28 @@ class Store:
             upd = int(fields.get("updated") or time.time() * 1000)
             if upd < (meta.get("updated") or 0):
                 return meta  # dữ liệu cũ hơn -> bỏ qua (thiết bị khác đã cập nhật mới hơn)
-            for k in ("pos", "finished", "opened", "title"):
+            for k in ("pos", "finished", "opened", "title", "cat", "fav"):
                 if k in fields and fields[k] is not None:
                     meta[k] = fields[k]
+            if "bookmarks" in fields and fields["bookmarks"] is not None:
+                meta["bookmarks"] = _clean_bookmarks(fields["bookmarks"])
             meta["updated"] = upd
             self._write_library()
             return meta
+
+    def get_pronounce(self) -> dict[str, str]:
+        return speechnorm.get_custom_abbr()
+
+    def set_pronounce(self, mapping: dict[str, str]) -> dict[str, str]:
+        with self.lock:
+            cleaned = speechnorm.set_custom_abbr(mapping)
+            self.settings["custom_abbr"] = cleaned
+            tmp = self.settings_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.settings, ensure_ascii=False), "utf-8")
+            tmp.replace(self.settings_path)
+            self.dirty_files.add("settings.json")
+            self.urgent = True
+            return cleaned
 
     def delete(self, doc_id: str) -> bool:
         with self.lock:
