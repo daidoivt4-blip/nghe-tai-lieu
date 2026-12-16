@@ -1,5 +1,5 @@
-﻿// Service worker: lÆ°u giao diá»‡n Ä‘á»ƒ má»Ÿ nhanh & cĂ i nhÆ° á»©ng dá»¥ng. KhĂ´ng lÆ°u dá»¯ liá»‡u API.
-const CACHE = 'nghe-tai-lieu-v2';
+// Service worker: lÆ°u giao diá»‡n Ä‘á»ƒ má»Ÿ nhanh & cĂ i nhÆ° á»©ng dá»¥ng. KhĂ´ng lÆ°u dá»¯ liá»‡u API.
+const CACHE = 'nghe-tai-lieu-v3';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

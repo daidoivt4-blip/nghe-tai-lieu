@@ -229,7 +229,6 @@ def _vieneu_get():
 
 def _to_mp3(wav, sr: int) -> bytes:
     """float32 -> MP3 24 kHz mono 48 kbps (cùng định dạng với giọng Microsoft để ghép file liền mạch)."""
-    import lameenc
     import numpy as np
 
     wav = np.asarray(wav, dtype=np.float32).reshape(-1)
@@ -238,12 +237,21 @@ def _to_mp3(wav, sr: int) -> bytes:
 
         wav = soxr.resample(wav, sr, 24000)
     pcm = (np.clip(wav, -1.0, 1.0) * 32767).astype("<i2").tobytes()
-    enc = lameenc.Encoder()
-    enc.set_bit_rate(48)
-    enc.set_in_sample_rate(24000)
-    enc.set_channels(1)
-    enc.set_quality(2)
-    return enc.encode(pcm) + enc.flush()
+    try:
+        import lameenc
+
+        enc = lameenc.Encoder()
+        enc.set_bit_rate(48)
+        enc.set_in_sample_rate(24000)
+        enc.set_channels(1)
+        enc.set_quality(2)
+        return bytes(enc.encode(pcm)) + bytes(enc.flush())
+    except ImportError:
+        import soundfile as sf
+
+        buf = io.BytesIO()
+        sf.write(buf, wav, 24000, format="MP3")
+        return buf.getvalue()
 
 
 def _vieneu_sync(text: str, voice_name: str) -> bytes:

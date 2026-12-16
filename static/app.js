@@ -562,10 +562,92 @@ const SILENT_URL = (() => {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 })();
 
+/* ------------------------------------------------------------- MP3: ghép câu thành đoạn dài */
+const MP3 = {
+  BR1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+  BR2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+  SR: { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] },
+  /** Bỏ ID3 + khung Xing/Info (nếu để lại, trình duyệt sẽ tưởng cả đoạn chỉ dài bằng câu đầu),
+   *  trả về {bytes, dur, br}. */
+  clean(buf) {
+    const b = new Uint8Array(buf);
+    let i = 0, end = b.length, samples = 0, sr = 24000, br = 48000, start = -1, first = true, skipFrom = -1, skipTo = -1;
+    if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) i = 10 + ((b[6] << 21) | (b[7] << 14) | (b[8] << 7) | b[9]);
+    if (end > 128 && b[end - 128] === 0x54 && b[end - 127] === 0x41 && b[end - 126] === 0x47) end -= 128; // ID3v1 "TAG"
+    while (i + 4 <= end) {
+      if (b[i] === 0xFF && (b[i + 1] & 0xE0) === 0xE0) {
+        const ver = (b[i + 1] >> 3) & 3, lay = (b[i + 1] >> 1) & 3, bri = (b[i + 2] >> 4) & 15, sri = (b[i + 2] >> 2) & 3, pad = (b[i + 2] >> 1) & 1;
+        if (ver !== 1 && lay === 1 && bri > 0 && bri < 15 && sri < 3) {
+          const fbr = (ver === 3 ? this.BR1 : this.BR2)[bri] * 1000, fsr = this.SR[ver][sri];
+          const len = Math.floor((ver === 3 ? 144 : 72) * fbr / fsr) + pad;
+          if (len < 4) { i++; continue; }
+          if (start < 0) start = i;
+          if (first) {
+            first = false;
+            const mono = ((b[i + 3] >> 6) & 3) === 3;
+            const side = ver === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+            const tag = String.fromCharCode(...b.slice(i + 4 + side, i + 8 + side));
+            if (tag === 'Xing' || tag === 'Info' || tag === 'VBRI' || String.fromCharCode(...b.slice(i + 36, i + 40)) === 'VBRI') {
+              skipFrom = i; skipTo = i + len; i += len; continue;
+            }
+          }
+          samples += ver === 3 ? 1152 : 576; sr = fsr; br = fbr;
+          i += len; continue;
+        }
+      }
+      i++;
+    }
+    if (start < 0) return { bytes: b, dur: 0.1, br };
+    let bytes = b.subarray(start, Math.min(i, end));
+    if (skipFrom >= 0) {
+      const out = new Uint8Array(bytes.length - (skipTo - skipFrom));
+      out.set(b.subarray(start, skipFrom), 0); out.set(b.subarray(skipTo, Math.min(i, end)), skipFrom - start);
+      bytes = out;
+    }
+    return { bytes, dur: samples / sr, br, frames: samples / (sr >= 32000 ? 1152 : 576) };
+  },
+  /** Khung "Xing" đầu đoạn ghép: ghi đúng tổng số khung + mục lục tua (TOC) → mọi trình phát (kể cả iPhone)
+   *  biết chính xác độ dài, không dừng sớm và tua đúng chỗ dù các câu có bitrate khác nhau. */
+  xing(parts) { // parts: [{len, dur, frames}]
+    const len = 144; // MPEG-2 L3 48 kbps 24 kHz mono
+    const f = new Uint8Array(len);
+    f[0] = 0xFF; f[1] = 0xF3; f[2] = (6 << 4) | (1 << 2); f[3] = 0xC0;
+    let frames = 0, bytes = len, total = 0;
+    for (const p of parts) { frames += p.frames; bytes += p.len; total += p.dur; }
+    const o = 4 + 9;
+    f.set([0x58, 0x69, 0x6E, 0x67], o);          // "Xing"
+    const dv = new DataView(f.buffer);
+    dv.setUint32(o + 4, 0x7);                      // có: số khung, số byte, TOC
+    dv.setUint32(o + 8, Math.round(frames));
+    dv.setUint32(o + 12, bytes);
+    let pi = 0, t0 = 0, b0 = len;
+    for (let k = 0; k < 100; k++) {
+      const t = (k / 100) * total;
+      while (pi < parts.length - 1 && t0 + parts[pi].dur <= t) { t0 += parts[pi].dur; b0 += parts[pi].len; pi++; }
+      const p = parts[pi] || { dur: 1, len: 0 };
+      const pos = b0 + Math.min(1, Math.max(0, (t - t0) / (p.dur || 1))) * p.len;
+      f[o + 16 + k] = Math.min(255, Math.floor((pos / bytes) * 256));
+    }
+    return f;
+  },
+  /** Khoảng lặng (MPEG-2 Layer III 24 kHz mono, cùng bitrate với câu liền trước). */
+  silence(ms, br = 48000) {
+    const idx = Math.max(1, this.BR2.indexOf(Math.round(br / 1000)));
+    const rate = this.BR2[idx] * 1000, len = Math.floor(72 * rate / 24000);
+    const n = Math.max(1, Math.round(ms / 24));
+    const f = new Uint8Array(len);
+    f[0] = 0xFF; f[1] = 0xF3; f[2] = (idx << 4) | (1 << 2); f[3] = 0xC0;
+    const out = new Uint8Array(len * n);
+    for (let k = 0; k < n; k++) out.set(f, k * len);
+    return { bytes: out, dur: n * 576 / 24000, frames: n };
+  },
+};
+
 const P = {
   segs: [], cum: [], chapters: [], total: 0, cur: 0,
   playing: false, loadedIdx: -1, token: 0, unlocked: false,
-  cache: new Map(), // key -> {promise, url}
+  cache: new Map(), // key -> {promise, url, blob, words, ready}
+  chunk: null,      // đoạn âm thanh dài đang phát: {a, b, url, offsets[], durs[], words[], total}
   follow: true,
   sleep: { mode: 'off', until: 0, endSeg: -1 },
 
@@ -580,6 +662,7 @@ const P = {
     for (const v of this.cache.values()) if (v.url) URL.revokeObjectURL(v.url);
     this.cache.clear();
     this.loadedIdx = -1;
+    if (this.chunk) { URL.revokeObjectURL(this.chunk.url); this.chunk = null; }
   },
   key(i) { return `${S.voice}|${i}`; },
 
@@ -593,7 +676,7 @@ const P = {
       // 1) đã tải về máy -> phát ngay, không cần mạng
       const off = docId ? await Offline.get(docId, S.voice, i) : null;
       if (off && off.blob) {
-        entry.url = URL.createObjectURL(off.blob); entry.words = off.words || [];
+        entry.blob = off.blob; entry.words = off.words || []; entry.ready = true;
         return entry;
       }
       let lastErr;
@@ -613,7 +696,7 @@ const P = {
           }
           const blob = await res.blob();
           entry.words = parseWords(res);
-          entry.url = URL.createObjectURL(blob);
+          entry.blob = blob; entry.ready = true;
           return entry;
         } catch (e) {
           lastErr = e;
@@ -632,16 +715,94 @@ const P = {
     // dọn bộ nhớ đệm xa vị trí hiện tại
     for (const [k, v] of this.cache) {
       const idx = +k.split('|')[1];
-      if ((idx < i - 3 || idx > i + 12 || !k.startsWith(S.voice + '|')) && v.url && idx !== this.loadedIdx) {
-        URL.revokeObjectURL(v.url); this.cache.delete(k);
+      if ((idx < i - 3 || idx > i + 80 || !k.startsWith(S.voice + '|')) && v.ready) this.cache.delete(k);
+    }
+    if (this._pfRunning) return; // chỉ một luồng tải trước tại một thời điểm
+    this._pfRunning = true;
+    try {
+      // tải trước lần lượt ~25 câu (~6 phút) để luôn ghép sẵn đoạn âm thanh kế tiếp
+      for (let j = this.cur + 1; j <= Math.min(this.segs.length - 1, this.cur + 25); j++) {
+        if (!this.segs.length || isDevice()) break;
+        try { await this.fetchAudio(j); } catch (_) { break; }
       }
+    } finally { this._pfRunning = false; }
+  },
+  /** Đọc MP3 của một câu: bỏ thẻ ID3/Xing, tính thời lượng chính xác. */
+  parsed(e) {
+    if (!e.parsedP) e.parsedP = e.blob.arrayBuffer().then((buf) => MP3.clean(buf));
+    return e.parsedP;
+  },
+  /** Ghép câu i và các câu kế tiếp đã tải sẵn thành một đoạn âm thanh dài (tối đa ~4 phút).
+   *  iPhone chỉ phải "chuyển bài" vài phút một lần -> nghe liên tục khi khoá màn hình. */
+  async buildChunk(i) {
+    const first = await this.fetchAudio(i);
+    const parts = [], meta = [], offsets = [], durs = [], words = [];
+    let t = 0, j = i;
+    while (j < this.segs.length && j - i < 40) {
+      const e = j === i ? first : this.cache.get(this.key(j));
+      if (!e || !e.ready) break;
+      const p = await this.parsed(e);
+      offsets.push(t); durs.push(p.dur); words.push(e.words || []);
+      parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames }); t += p.dur;
+      const gap = j + 1 < this.segs.length ? this.gapAfter(j) : 0;
+      if (gap > 0) {
+        const s = MP3.silence(gap, p.br);
+        parts.push(s.bytes); meta.push({ len: s.bytes.length, dur: s.dur, frames: s.frames }); t += s.dur;
+      }
+      j++;
+      if (t >= 240) break;
     }
-    // tải trước lần lượt từng câu (không dồn dập) để dịch vụ giọng đọc không từ chối
-    const my = this.token;
-    for (let j = i + 1; j <= Math.min(this.segs.length - 1, i + 6); j++) {
-      if (my !== this.token) return;
-      try { await this.fetchAudio(j); } catch (_) { return; }
-    }
+    parts.unshift(MP3.xing(meta));
+    return { a: i, b: j - 1, url: URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' })), offsets, durs, words, total: t };
+  },
+  /** Câu đang phát trong đoạn dài, theo thời gian hiện tại. */
+  chunkIndexAt(t) {
+    const o = this.chunk.offsets;
+    let lo = 0, hi = o.length - 1, k = 0;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (o[m] <= t + 0.01) { k = m; lo = m + 1; } else hi = m - 1; }
+    return k;
+  },
+  chunkActive() { return !isDevice() && this.chunk && audio.src === this.chunk.url; },
+  /** Thời gian (giây) đã phát trong câu hiện tại và độ dài câu. */
+  segTime() {
+    if (!this.chunkActive() || this.cur < this.chunk.a || this.cur > this.chunk.b) return null;
+    const k = this.cur - this.chunk.a;
+    return { t: audio.currentTime - this.chunk.offsets[k], dur: this.chunk.durs[k] };
+  },
+  /** Gọi khi thời gian phát thay đổi: cập nhật câu đang đọc, xử lý chế độ dừng / lặp / hẹn giờ. */
+  onTime(skipDone) {
+    if (!this.chunkActive()) return;
+    const c = this.chunk, seg = c.a + this.chunkIndexAt(audio.currentTime);
+    if (seg === this.cur) return;
+    const prev = this.cur;
+    if (!skipDone && this.playing && seg === prev + 1 && prev >= c.a && this.onSegmentDone(prev)) return;
+    this.cur = seg; this.loadedIdx = seg; this.words = c.words[seg - c.a];
+    UI.highlight(seg); UI.wordify(seg); Reader.savePos();
+    if (this.playing) this.prefetch(seg);
+  },
+  /** Câu p vừa đọc xong. Trả về true nếu đã dừng / chuyển hướng phát. */
+  onSegmentDone(p) {
+    if (this.checkSleep(true)) { this.parkAt(this.cur); return true; }
+    const mode = S.mode || 'cont';
+    if (mode === 'cont') return false;
+    const kind = mode.replace(/^r/, '');
+    const [a, b] = this.rangeOf(kind, p);
+    if (p < b) return false;
+    if (mode.startsWith('r')) { this.playAt(a); return true; }
+    const label = { para: 'đoạn', sect: 'mục', chap: 'phần' }[kind];
+    const nxt = Math.min(b + 1, this.segs.length - 1);
+    this.cur = nxt; UI.highlight(nxt);
+    this.pause();
+    this.parkAt(nxt);
+    toast(`Đã nghe hết ${label}. Bấm ▶ để nghe tiếp`);
+    return true;
+  },
+  /** Đặt con trỏ âm thanh về đầu câu i (nếu nằm trong đoạn đang nạp) để lần bấm ▶ sau phát đúng chỗ. */
+  parkAt(i) {
+    if (this.chunkActive() && i >= this.chunk.a && i <= this.chunk.b) {
+      audio.currentTime = this.chunk.offsets[i - this.chunk.a] + 0.001;
+      this.loadedIdx = i;
+    } else this.loadedIdx = -1;
   },
   unlock() {
     if (this.unlocked) return;
@@ -659,11 +820,25 @@ const P = {
     if (!this.playing) return;
     if (isDevice()) return this.playDevice(i, my);
     if (Device.ok && speechSynthesis.speaking) speechSynthesis.cancel();
+    // câu nằm trong đoạn âm thanh đang nạp -> chỉ cần tua tới
+    if (this.chunkActive() && i >= this.chunk.a && i <= this.chunk.b) {
+      const k = i - this.chunk.a;
+      let t = this.chunk.offsets[k];
+      if (seekTo !== null) t += seekTo < 0 ? Math.max(0, this.chunk.durs[k] + seekTo) : Math.min(seekTo, Math.max(0, this.chunk.durs[k] - 0.2));
+      audio.currentTime = t + 0.001;
+      this.loadedIdx = i; this.words = this.chunk.words[k];
+      UI.wordify(i);
+      audio.playbackRate = S.speed;
+      if (audio.paused) { try { await audio.play(); } catch (e) { if (e.name === 'NotAllowedError') { this.pause(); toast('Bấm nút ▶ để bắt đầu nghe'); } } }
+      UI.setLoading(false);
+      this.prefetch(i);
+      return;
+    }
     UI.setLoading(true);
     this.prefetch(i); // bắt đầu tải trước các câu sau ngay lập tức
-    let entry;
+    let chunk;
     try {
-      entry = await this.fetchAudio(i);
+      chunk = await this.buildChunk(i);
     } catch (e) {
       if (my !== this.token) return;
       UI.setLoading(false);
@@ -671,19 +846,21 @@ const P = {
       this.pause();
       return;
     }
-    if (my !== this.token || !this.playing) return;
-    audio.src = entry.url;
+    if (my !== this.token || !this.playing) { URL.revokeObjectURL(chunk.url); return; }
+    const old = this.chunk;
+    this.chunk = chunk;
+    audio.src = chunk.url;
+    if (old) setTimeout(() => URL.revokeObjectURL(old.url), 5000);
     this.loadedIdx = i;
-    this.words = entry.words || [];
+    this.words = chunk.words[0] || [];
     UI.wordify(i);
     audio.defaultPlaybackRate = S.speed;
     audio.playbackRate = S.speed;
     if (seekTo !== null) {
       // tua sang câu khác: seekTo âm = tính từ cuối câu
-      const apply = () => {
-        const d = audio.duration;
-        if (isFinite(d) && d > 0) audio.currentTime = seekTo < 0 ? Math.max(0, d + seekTo) : Math.min(seekTo, Math.max(0, d - 0.3));
-      };
+      const d0 = chunk.durs[0];
+      const target = seekTo < 0 ? Math.max(0, d0 + seekTo) : Math.min(seekTo, Math.max(0, d0 - 0.3));
+      const apply = () => { audio.currentTime = target; };
       if (audio.readyState >= 1) apply(); else audio.addEventListener('loadedmetadata', apply, { once: true });
     }
     try {
@@ -802,18 +979,18 @@ const P = {
   seek(delta) {
     if (!this.segs.length) return;
     const last = this.segs.length - 1;
-    const loaded = !isDevice() && this.loadedIdx === this.cur && audio.src && audio.src !== SILENT_URL && isFinite(audio.duration);
-    if (!loaded) { this.jump(this.cur + (delta > 0 ? 1 : -1)); return; }
-    const t = audio.currentTime + delta;
     this.follow = true;
+    if (!this.chunkActive() || this.loadedIdx !== this.cur) { this.jump(this.cur + (delta > 0 ? 1 : -1)); return; }
+    const c = this.chunk, t = audio.currentTime + delta;
     if (t < 0) {
-      if (this.cur === 0) { audio.currentTime = 0; return; }
-      if (this.playing) this.playAt(this.cur - 1, t); else this.jump(this.cur - 1);
-    } else if (t >= audio.duration - 0.05) {
-      if (this.cur >= last) return;
-      if (this.playing) this.playAt(this.cur + 1, t - audio.duration); else this.jump(this.cur + 1);
+      if (c.a === 0) { audio.currentTime = 0; this.onTime(true); return; }
+      if (this.playing) this.playAt(c.a - 1, t); else this.jump(c.a - 1);
+    } else if (t >= c.total - 0.05) {
+      if (c.b >= last) return;
+      if (this.playing) this.playAt(c.b + 1, t - c.total); else this.jump(c.b + 1);
     } else {
       audio.currentTime = t;
+      this.onTime(true);
       UI.progress();
     }
   },
@@ -838,11 +1015,25 @@ const P = {
     return [ch[s].seg, e];
   },
   prev() {
-    if (!isDevice() && this.playing && this.loadedIdx === this.cur && audio.currentTime > 2.5) { audio.currentTime = 0; return; }
+    if (!isDevice() && this.playing && this.loadedIdx === this.cur) {
+      const st = this.segTime();
+      if (st && st.t > 2.5) { audio.currentTime = this.chunk.offsets[this.cur - this.chunk.a] + 0.001; return; }
+    }
     if (this.cur > 0) this.jump(this.cur - 1);
   },
   onEnded() {
     if (!this.playing) return;
+    // giọng máy chủ: hết cả đoạn âm thanh dài -> xử lý câu cuối rồi nạp đoạn kế tiếp
+    if (!isDevice() && this.chunk) {
+      const lastSeg = this.chunk.b;
+      this.cur = lastSeg;
+      if (this.onSegmentDone(lastSeg)) return;
+      if (lastSeg < this.segs.length - 1) { this.playAt(lastSeg + 1); return; }
+      this.pause();
+      Reader.markFinished();
+      toast('Đã đọc hết tài liệu 🎉');
+      return;
+    }
     if (this.checkSleep(true)) return;
     const mode = S.mode || 'cont';
     if (mode !== 'cont') {
@@ -906,12 +1097,13 @@ audio.addEventListener('error', () => {
   const k = P.key(P.cur); const v = P.cache.get(k);
   if (v) { if (v.url) URL.revokeObjectURL(v.url); P.cache.delete(k); }
   P.loadedIdx = -1;
+  if (P.chunk) { URL.revokeObjectURL(P.chunk.url); P.chunk = null; }
   setTimeout(() => P.playing && P.playAt(P.cur), 600);
 });
 // Khi hệ thống (cuộc gọi, tai nghe rút ra) tạm dừng âm thanh
 audio.addEventListener('pause', () => {
   if (P.playing && !audio.ended && audio.src !== SILENT_URL && audio.currentTime > 0 && P.loadedIdx === P.cur
-      && audio.currentTime < (audio.duration || Infinity) - 0.05) {
+      && audio.currentTime < (P.chunkActive() ? P.chunk.total : (audio.duration || Infinity)) - 0.3) {
     P.playing = false; ++P.token; UI.setPlaying(false); Reader.savePos(true);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   }
@@ -947,8 +1139,10 @@ if ('mediaSession' in navigator) {
 // cập nhật đồng hồ thời gian khi đang phát (tối đa ~3 lần/giây)
 let _lastTU = 0;
 audio.addEventListener('timeupdate', () => {
+  if (audio.src === SILENT_URL) return;
+  P.onTime(); // theo dõi câu đang đọc trong đoạn âm thanh dài (kể cả khi tắt màn hình)
   const now = Date.now();
-  if (now - _lastTU < 300 || audio.src === SILENT_URL || document.hidden) return;
+  if (now - _lastTU < 300 || document.hidden) return;
   _lastTU = now;
   UI.progress();
 });
@@ -1009,15 +1203,16 @@ const UI = {
       this.markWord((P.devFrac || 0) * P.segs[P.cur].t.length);
       return;
     }
-    if (P.loadedIdx !== P.cur || this.wordSeg !== P.cur || !isFinite(audio.duration) || audio.duration <= 0) return;
-    const t = audio.currentTime * 1000, W = P.words;
+    const st = P.segTime();
+    if (!st || P.loadedIdx !== P.cur || this.wordSeg !== P.cur || !(st.dur > 0)) return;
+    const t = st.t * 1000, W = P.words;
     let frac;
     if (W && W.length) {
       let lo = 0, hi = W.length - 1, k = -1;
       while (lo <= hi) { const m = (lo + hi) >> 1; if (W[m][0] <= t) { k = m; lo = m + 1; } else hi = m - 1; }
       if (k < 0) frac = 0;
       else { const w = W[k]; frac = t <= w[1] ? w[2] + (w[3] - w[2]) * (t - w[0]) / Math.max(1, w[1] - w[0]) : w[3]; }
-    } else frac = audio.currentTime / audio.duration;
+    } else frac = clamp(st.t / st.dur, 0, 1);
     this.markWord(frac * P.segs[P.cur].t.length);
   },
   markWord(p) {
@@ -1044,8 +1239,9 @@ const UI = {
     // thời gian ước tính theo số ký tự, cộng phần đã phát của câu hiện tại
     let frac = 0;
     if (isDevice()) frac = P.loadedIdx === P.cur ? clamp(P.devFrac || 0, 0, 1) : 0;
-    else if (P.loadedIdx === P.cur && isFinite(audio.duration) && audio.duration > 0 && audio.src !== SILENT_URL) {
-      frac = clamp(audio.currentTime / audio.duration, 0, 1);
+    else if (P.loadedIdx === P.cur) {
+      const st = P.segTime();
+      if (st && st.dur > 0) frac = clamp(st.t / st.dur, 0, 1);
     }
     const doneChars = (P.cum[P.cur] || 0) + frac * (P.segs[P.cur]?.t.length || 0);
     const k = CHARS_PER_SEC * S.speed;
