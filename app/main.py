@@ -96,7 +96,7 @@ async def config():
         "version": VERSION,
         "password_required": bool(APP_PASSWORD),
         "voices": tts.available_voices(),
-        "default_voice": tts.DEFAULT_VOICE,
+        "default_voice": tts.default_voice(),
         "ocr": _tesseract_available(),
         "max_upload_mb": MAX_UPLOAD_MB,
         "sync": True,
@@ -182,6 +182,8 @@ async def extract_file(file: UploadFile = File(...)):
 
     async def run():
         try:
+            if len(data) > 2 * 1024 * 1024:
+                await asyncio.to_thread(tts.release_memory)
             blocks = await asyncio.to_thread(extract, name, data, progress)
             progress(0.99, "Đang chia câu và lưu vào thư viện...")
             doc = await asyncio.to_thread(build_document, blocks, title)

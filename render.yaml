@@ -1,4 +1,4 @@
-# Triển khai lên Render.com (gói miễn phí) — bấm nút Deploy trong README hoặc dùng Blueprint
+# Triển khai lên Render.com (gói miễn phí) — có sẵn 11 giọng đọc truyện VieNeu v3 Nano
 services:
   - type: web
     name: nghe-tai-lieu
@@ -10,10 +10,10 @@ services:
     autoDeploy: true
     envVars:
       - key: APP_PASSWORD
-        sync: false          # Render sẽ hỏi bạn nhập mật khẩu vào web
+        sync: false
       - key: GH_STORE_REPO
         value: daidoivt4-blip/nghe-tai-lieu-data
       - key: GH_STORE_TOKEN
-        sync: false          # token GitHub để lưu thư viện bền vững vào kho riêng tư
-      - key: VIENEU
-        value: "0"
+        sync: false
+      - key: VIENEU_MODE
+        value: v3nano

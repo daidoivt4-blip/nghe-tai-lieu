@@ -1,11 +1,14 @@
 """Tổng hợp giọng nói nhiều tầng:
-1. Microsoft Edge Neural TTS (miễn phí)            — giọng Hoài My / Nam Minh
-2. Azure Speech chính thức (tuỳ chọn, có khoá)    — CÙNG giọng, gói F0 miễn phí 500k ký tự/tháng
-3. Google Translate TTS (dự phòng cuối)          — để không bao giờ bị im lặng
+1. VieNeu-TTS (chạy trực tiếp trên máy chủ, miễn phí, 11-18 giọng Việt truyền cảm như đọc truyện)
+   - Trên Cloud (Render 512 MB): tự dùng bản v3 Nano siêu nhẹ (24 kHz, 11 giọng Bắc/Nam)
+   - Trên máy tính mạnh / HF Spaces: dùng bản v3 Turbo (48 kHz, 18 giọng)
+2. Microsoft Edge Neural TTS / Azure Speech (Hoài My, Nam Minh + giọng tiếng Anh)
+3. Google Translate TTS (dự phòng cuối cùng để không bao giờ im lặng)
 """
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import importlib.util
 import io
@@ -24,7 +27,82 @@ from .speechnorm import prepare
 
 log = logging.getLogger("tts")
 
-VOICES = [
+def _detect_low_mem() -> bool:
+    if os.environ.get("RENDER") or os.environ.get("LOW_MEM"):
+        return True
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = Path_read(p).strip()
+            if v.isdigit() and int(v) <= 1600 * 1024 * 1024:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def Path_read(p: str) -> str:
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+LOW_MEM = _detect_low_mem()
+VIENEU_MODE = os.environ.get("VIENEU_MODE") or ("v3nano" if LOW_MEM else "v3turbo")
+VIENEU_STEPS = int(os.environ.get("VIENEU_STEPS", "12"))
+VIENEU_THREADS = int(os.environ.get("VIENEU_THREADS", "1" if LOW_MEM else "0"))
+VIENEU_ENABLED = os.environ.get("VIENEU_DISABLE") != "1" and importlib.util.find_spec("vieneu") is not None
+
+# 11 giọng của bản v3 Nano (nhẹ, chạy trên Cloud Render miễn phí)
+VIENEU_NANO_PRESETS = [
+    ("Mỹ Duyên", "Nữ · Bắc · đọc truyện truyền cảm"),
+    ("Anh Khôi", "Nam · Bắc · kể chuyện trầm ấm"),
+    ("Đức Trí", "Nam · Bắc · đọc truyện rõ ràng"),
+    ("Trúc Ly", "Nữ · Bắc · tự nhiên, nhẹ nhàng"),
+    ("Minh Quân", "Nam · Bắc · tự nhiên"),
+    ("Mạnh Dũng", "Nam · Bắc · tự nhiên, chững chạc"),
+    ("Mai Anh", "Nữ · Bắc · phong cách tin tức"),
+    ("Xuân Tiên", "Nữ · Bắc · phong cách tin tức"),
+    ("Hữu Quân", "Nam · Bắc · phong cách tin tức"),
+    ("Adam", "Nam · Nam · tự nhiên"),
+    ("Ái Hân", "Nữ · Nam · phong cách tin tức"),
+]
+
+# 18 giọng của bản v3 Turbo (máy tính cá nhân / máy chủ RAM >= 2 GB)
+VIENEU_TURBO_PRESETS = [
+    ("Thiện Minh", "Nam · Bắc · kể chuyện"),
+    ("Ngọc Huyền", "Nữ · Bắc · tự nhiên"),
+    ("Thanh Bình", "Nam · Bắc · kể chuyện"),
+    ("Ngọc Linh", "Nữ · Bắc · kể chuyện"),
+    ("Quỳnh Anh", "Nữ · Bắc · đọc truyện"),
+    ("Thiền Tâm Đức", "Nam · Bắc · kể chuyện"),
+    ("Trúc Ly", "Nữ · Bắc · tự nhiên"),
+    ("Hải Đăng", "Nam · Bắc · tự nhiên"),
+    ("Mai Anh", "Nữ · Bắc · tin tức"),
+    ("Minh Đức", "Nam · Bắc · tin tức"),
+    ("Đoan Trang", "Nữ · Bắc · tự nhiên"),
+    ("Phạm Tuyên", "Nam · Bắc · tự nhiên"),
+    ("Xuân Vĩnh", "Nam · Bắc · tự nhiên"),
+    ("Quốc Tuấn", "Nam · Bắc · tự nhiên"),
+    ("Thùy Dung", "Nữ · Nam · tin tức"),
+    ("Thái Sơn", "Nam · Nam · kể chuyện"),
+    ("Quang Sơn", "Nam · Trung · tự nhiên"),
+    ("Ngọc Trân", "Nữ · Trung · tự nhiên"),
+]
+
+VIENEU_PRESETS = VIENEU_NANO_PRESETS if VIENEU_MODE == "v3nano" else VIENEU_TURBO_PRESETS
+_VIENEU_NAMES = {n for n, _ in VIENEU_PRESETS}
+_VIENEU_FALLBACK_MAP = {
+    # Ánh xạ chéo khi người dùng đồng bộ cài đặt giữa máy tính (Turbo) và Cloud (Nano)
+    "Thiện Minh": "Anh Khôi", "Thanh Bình": "Đức Trí", "Thiền Tâm Đức": "Anh Khôi",
+    "Hải Đăng": "Minh Quân", "Minh Đức": "Hữu Quân", "Phạm Tuyên": "Mạnh Dũng",
+    "Xuân Vĩnh": "Minh Quân", "Quốc Tuấn": "Mạnh Dũng", "Thái Sơn": "Adam", "Quang Sơn": "Minh Quân",
+    "Ngọc Huyền": "Mỹ Duyên", "Ngọc Linh": "Mỹ Duyên", "Quỳnh Anh": "Mỹ Duyên",
+    "Đoan Trang": "Trúc Ly", "Thùy Dung": "Ái Hân", "Ngọc Trân": "Trúc Ly",
+    "Anh Khôi": "Thiện Minh", "Mỹ Duyên": "Quỳnh Anh", "Đức Trí": "Thanh Bình",
+    "Minh Quân": "Hải Đăng", "Mạnh Dũng": "Phạm Tuyên", "Xuân Tiên": "Mai Anh",
+    "Hữu Quân": "Minh Đức", "Ái Hân": "Thùy Dung",
+}
+
+MS_VOICES = [
     {"id": "vi-VN-HoaiMyNeural", "name": "Hoài My (nữ, miền Bắc)", "lang": "vi", "group": "ms"},
     {"id": "vi-VN-NamMinhNeural", "name": "Nam Minh (nam, miền Bắc)", "lang": "vi", "group": "ms"},
     {"id": "en-US-AvaMultilingualNeural", "name": "Ava (nữ, tiếng Anh)", "lang": "en", "group": "en"},
@@ -32,38 +110,33 @@ VOICES = [
     {"id": "en-GB-SoniaNeural", "name": "Sonia (nữ, Anh-Anh)", "lang": "en", "group": "en"},
 ]
 
-# Giọng VieNeu-TTS (mã nguồn mở, chạy ngay trên máy chủ, không phụ thuộc dịch vụ ngoài)
-VIENEU_PRESETS = [
-    ("Thiện Minh", "Nam · Bắc · kể chuyện"), ("Mai Anh", "Nữ · Bắc · tin tức"),
-    ("Hải Đăng", "Nam · Bắc · tự nhiên"), ("Trúc Ly", "Nữ · Bắc · tự nhiên"),
-    ("Ngọc Huyền", "Nữ · Bắc · tự nhiên"), ("Thiền Tâm Đức", "Nam · Bắc · kể chuyện"),
-    ("Minh Đức", "Nam · Bắc · tin tức"), ("Ngọc Linh", "Nữ · Bắc · kể chuyện"),
-    ("Quỳnh Anh", "Nữ · Bắc · đọc truyện"), ("Thanh Bình", "Nam · Bắc · kể chuyện"),
-    ("Đoan Trang", "Nữ · Bắc · tự nhiên"), ("Phạm Tuyên", "Nam · Bắc · tự nhiên"),
-    ("Xuân Vĩnh", "Nam · Bắc · tự nhiên"), ("Quốc Tuấn", "Nam · Bắc · tự nhiên"),
-    ("Thùy Dung", "Nữ · Nam · tin tức"), ("Thái Sơn", "Nam · Nam · kể chuyện"),
-    ("Quang Sơn", "Nam · Trung · tự nhiên"), ("Ngọc Trân", "Nữ · Trung · tự nhiên"),
-]
-VIENEU_ENABLED = os.environ.get("VIENEU", "1") != "0" and importlib.util.find_spec("vieneu") is not None
 if VIENEU_ENABLED:
-    VOICES = VOICES[:2] + [
-        {"id": f"vn:{n}", "name": f"{n} ({d.split(' · ')[0].lower()}, miền {d.split(' · ')[1]})", "lang": "vi",
-         "group": "vieneu", "desc": d}
+    VOICES = [
+        {
+            "id": f"vn:{n}",
+            "name": f"{n} ({d.split(' · ')[0].lower()}, miền {d.split(' · ')[1]})",
+            "lang": "vi",
+            "group": "vieneu",
+            "desc": d,
+        }
         for n, d in VIENEU_PRESETS
-    ] + VOICES[2:]
-VOICE_IDS = {v["id"] for v in VOICES}
-DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+    ] + MS_VOICES
+    DEFAULT_VOICE = f"vn:{VIENEU_PRESETS[0][0]}"
+else:
+    VOICES = MS_VOICES
+    DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+
+VOICE_IDS = {v["id"] for v in VOICES} | set(f"vn:{k}" for k in _VIENEU_FALLBACK_MAP)
 
 AZURE_KEY = os.environ.get("AZURE_SPEECH_KEY", "").strip()
 AZURE_REGION = os.environ.get("AZURE_SPEECH_REGION", "southeastasia").strip()
-MP3_FORMAT = "audio-24khz-48kbitrate-mono-mp3"  # giống định dạng của Edge -> ghép file MP3 liền mạch
+MP3_FORMAT = "audio-24khz-48kbitrate-mono-mp3"
 
-# Giới hạn kết nối đồng thời: dịch vụ Microsoft từ chối khi gửi dồn dập nhiều yêu cầu cùng lúc
 _sem = asyncio.Semaphore(2)
 
 
 class _LRU:
-    def __init__(self, max_bytes: int = 150 * 1024 * 1024):
+    def __init__(self, max_bytes: int = (24 if LOW_MEM else 150) * 1024 * 1024):
         self.data: OrderedDict[str, tuple[bytes, list]] = OrderedDict()
         self.size = 0
         self.max = max_bytes
@@ -85,19 +158,21 @@ class _LRU:
 
 
 _cache = _LRU()
-_stats = {"edge_ok": 0, "edge_fail": 0, "azure_ok": 0, "azure_fail": 0, "google": 0,
-          "last_error": "", "last_error_at": 0.0}
+_stats = {
+    "vieneu_ok": 0, "vieneu_fail": 0, "edge_ok": 0, "edge_fail": 0,
+    "azure_ok": 0, "azure_fail": 0, "google": 0, "last_error": "", "last_error_at": 0.0,
+}
 
 
 class _Breaker:
-    """Cầu dao: Edge lỗi liên tiếp nhiều lần -> tạm bỏ qua một lúc để người nghe không phải chờ."""
+    """Cầu dao: Edge lỗi liên tiếp -> tạm bỏ qua để không làm người nghe chờ."""
 
     def __init__(self, threshold: int = 3, cooldown: float = 600, probe_every: float = 60):
         self.threshold, self.cooldown, self.probe_every = threshold, cooldown, probe_every
         self.streak = 0
         self.open_until = 0.0
         self.last_probe = 0.0
-        self.tripped = False  # đã từng bị chặn -> sau thời gian nghỉ chỉ thử 1 lần (nửa mở)
+        self.tripped = False
 
     def available(self) -> bool:
         return time.time() >= self.open_until
@@ -106,7 +181,6 @@ class _Breaker:
         return self.tripped and self.available()
 
     def probe(self) -> bool:
-        """Đang tạm ngưng: cứ 30 giây cho thử 1 lần để biết dịch vụ đã trở lại chưa."""
         now = time.time()
         if now - self.last_probe >= self.probe_every:
             self.last_probe = now
@@ -124,15 +198,20 @@ class _Breaker:
             self.open_until = time.time() + self.cooldown
             self.streak = 0
             self.tripped = True
-            log.warning("Edge TTS bị chặn -> tạm ngưng %ds, dùng giọng dự phòng", self.cooldown)
+            log.warning("Edge TTS bị chặn -> tạm ngưng %ds, dùng giọng thay thế", self.cooldown)
 
 
 _edge_breaker = _Breaker()
 
 
 def stats() -> dict:
-    return dict(_stats, cache_items=len(_cache.data), cache_mb=round(_cache.size / 1048576, 1),
-                azure_configured=bool(AZURE_KEY), edge_paused=not _edge_breaker.available())
+    return dict(
+        _stats,
+        cache_items=len(_cache.data),
+        cache_mb=round(_cache.size / 1048576, 1),
+        azure_configured=bool(AZURE_KEY),
+        edge_paused=not _edge_breaker.available(),
+    )
 
 
 class TTSError(Exception):
@@ -145,8 +224,10 @@ def _note_error(e: Exception) -> None:
 
 
 async def _edge(text: str, voice: str, rate: str, pitch: str) -> tuple[bytes, list]:
-    comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, connect_timeout=8,
-                                receive_timeout=30, max_retries=0, boundary="WordBoundary")
+    comm = edge_tts.Communicate(
+        text, voice, rate=rate, pitch=pitch, connect_timeout=8,
+        receive_timeout=30, max_retries=0, boundary="WordBoundary",
+    )
     buf = io.BytesIO()
     marks = []
     async for chunk in comm.stream():
@@ -161,7 +242,6 @@ async def _edge(text: str, voice: str, rate: str, pitch: str) -> tuple[bytes, li
 
 
 def _word_timeline(text: str, marks: list) -> list:
-    """[[bắt đầu ms, kết thúc ms, vị trí đầu (0..1), vị trí cuối (0..1)], ...] theo văn bản được đọc."""
     out = []
     n = max(1, len(text))
     low = text.lower()
@@ -185,11 +265,15 @@ async def _azure(text: str, voice: str, rate: str, pitch: str) -> tuple[bytes, l
     if _azure_session is None or _azure_session.closed:
         _azure_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
     lang = "-".join(voice.split("-")[:2])
-    ssml = (f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'>"
-            f"<voice name='{voice}'><prosody rate='{rate}' pitch='{pitch}'>{escape(text)}</prosody></voice></speak>")
+    ssml = (
+        f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'>"
+        f"<voice name='{voice}'><prosody rate='{rate}' pitch='{pitch}'>{escape(text)}</prosody></voice></speak>"
+    )
     url = f"https://{AZURE_REGION}.tts.speech.microsoft.com/cognitiveservices/v1"
-    headers = {"Ocp-Apim-Subscription-Key": AZURE_KEY, "Content-Type": "application/ssml+xml",
-               "X-Microsoft-OutputFormat": MP3_FORMAT, "User-Agent": "nghe-tai-lieu"}
+    headers = {
+        "Ocp-Apim-Subscription-Key": AZURE_KEY, "Content-Type": "application/ssml+xml",
+        "X-Microsoft-OutputFormat": MP3_FORMAT, "User-Agent": "nghe-tai-lieu",
+    }
     async with _azure_session.post(url, data=ssml.encode("utf-8"), headers=headers) as r:
         if r.status != 200:
             raise TTSError(f"Azure {r.status}: {(await r.text())[:150]}")
@@ -201,24 +285,53 @@ async def _azure(text: str, voice: str, rate: str, pitch: str) -> tuple[bytes, l
 
 _vieneu_model = None
 _vieneu_lock = threading.Lock()
-_vieneu_info: dict = {"loaded": False, "load_s": None, "last_rtf": None, "mode": None}
+_vieneu_info: dict = {"loaded": False, "load_s": None, "last_rtf": None, "mode": VIENEU_MODE}
+_ort_patched = False
+
+
+def _patch_ort_low_mem() -> None:
+    """Tắt bộ cấp phát arena của ONNX Runtime trên máy chủ ít RAM (Render 512 MB)."""
+    global _ort_patched
+    if _ort_patched or not LOW_MEM:
+        return
+    try:
+        import onnxruntime as ort
+
+        orig = ort.SessionOptions
+
+        def low_mem_so():
+            so = orig()
+            so.enable_cpu_mem_arena = False
+            so.enable_mem_pattern = False
+            return so
+
+        ort.SessionOptions = low_mem_so
+        _ort_patched = True
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _vieneu_get():
-    """Nạp mô hình VieNeu một lần (lần đầu mất ~10-60 giây)."""
     global _vieneu_model
     if _vieneu_model is None:
         if _vieneu_info.get("broken"):
             raise TTSError("VieNeu không khả dụng trên máy chủ này")
+        _patch_ort_low_mem()
         from vieneu import Vieneu
 
         t = time.time()
-        mode = os.environ.get("VIENEU_MODE", "v3turbo")
-        kw = {}
+        mode = VIENEU_MODE
+        kw: dict = {}
+        if VIENEU_THREADS > 0:
+            kw["threads"] = VIENEU_THREADS
+        nano_dir = os.environ.get("VIENEU_NANO_DIR") or "/home/user/app/models/v3nano"
+        if mode == "v3nano" and os.path.isfile(os.path.join(nano_dir, "config.json")):
+            kw["onnx_dir"] = nano_dir
         if mode == "v3turbo":
             kw["precision"] = os.environ.get("VIENEU_PRECISION", "fp32")
         try:
             _vieneu_model = Vieneu(mode, **kw)
+            gc.collect()
         except Exception:
             _vieneu_info["broken"] = True
             raise
@@ -227,8 +340,25 @@ def _vieneu_get():
     return _vieneu_model
 
 
+def release_memory() -> None:
+    """Giải phóng tạm mô hình VieNeu trên máy chủ 512 MB khi cần xử lý file PDF lớn."""
+    global _vieneu_model
+    if not LOW_MEM or _vieneu_model is None:
+        return
+    with _vieneu_lock:
+        _vieneu_model = None
+        _vieneu_info["loaded"] = False
+        gc.collect()
+
+
+def _resolve_vieneu_voice(name: str) -> str:
+    if name in _VIENEU_NAMES:
+        return name
+    return _VIENEU_FALLBACK_MAP.get(name, VIENEU_PRESETS[0][0])
+
+
 def _to_mp3(wav, sr: int) -> bytes:
-    """float32 -> MP3 24 kHz mono 48 kbps (cùng định dạng với giọng Microsoft để ghép file liền mạch)."""
+    """float32 -> MP3 24 kHz mono 48 kbps (chuẩn hoá âm lượng đều giữa các giọng)."""
     import numpy as np
 
     wav = np.asarray(wav, dtype=np.float32).reshape(-1)
@@ -236,6 +366,9 @@ def _to_mp3(wav, sr: int) -> bytes:
         import soxr
 
         wav = soxr.resample(wav, sr, 24000)
+    peak = float(np.abs(wav).max()) if wav.size else 0.0
+    if 0.05 < peak < 0.82:
+        wav = wav * min(1.9, 0.88 / peak)
     pcm = (np.clip(wav, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     try:
         import lameenc
@@ -254,25 +387,35 @@ def _to_mp3(wav, sr: int) -> bytes:
         return buf.getvalue()
 
 
-def _vieneu_sync(text: str, voice_name: str) -> bytes:
-    with _vieneu_lock:  # mô hình dùng chung -> mỗi lần đọc 1 câu
+def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0) -> bytes:
+    vname = _resolve_vieneu_voice(voice_name)
+    with _vieneu_lock:
         m = _vieneu_get()
         t = time.time()
-        wav = m.infer(text, voice=voice_name)
-        sr = getattr(m, "sample_rate", 48000)
+        if VIENEU_MODE == "v3nano":
+            wav = m.infer(text, voice=vname, steps=VIENEU_STEPS, speed=max(0.6, min(1.8, speed)))
+        else:
+            wav = m.infer(text, voice=vname)
+        sr = getattr(m, "sample_rate", 24000 if VIENEU_MODE == "v3nano" else 48000)
         dur = max(0.1, len(wav) / sr)
         _vieneu_info["last_rtf"] = round((time.time() - t) / dur, 2)
     return _to_mp3(wav, sr)
 
 
 def vieneu_status() -> dict:
-    return dict(_vieneu_info, enabled=VIENEU_ENABLED)
+    return dict(_vieneu_info, enabled=VIENEU_ENABLED, low_mem=LOW_MEM)
 
 
 def available_voices() -> list[dict]:
     if _vieneu_info.get("broken"):
         return [v for v in VOICES if v.get("group") != "vieneu"]
     return VOICES
+
+
+def default_voice() -> str:
+    if VIENEU_ENABLED and not _vieneu_info.get("broken"):
+        return f"vn:{VIENEU_PRESETS[0][0]}"
+    return "vi-VN-HoaiMyNeural"
 
 
 def _gtts_sync(text: str, lang: str) -> bytes:
@@ -283,46 +426,54 @@ def _gtts_sync(text: str, lang: str) -> bytes:
     return buf.getvalue()
 
 
-async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", pitch: str = "+0Hz",
-                     allow_fallback: bool = True, attempts: int = 3) -> tuple[bytes, str, list]:
-    """Trả về (mp3_bytes, engine, word_timeline).
+def _rate_to_speed(rate: str) -> float:
+    try:
+        return 1.0 + int(rate.replace("%", "").replace("+", "")) / 100.0
+    except ValueError:
+        return 1.0
 
-    allow_fallback=False: chỉ dùng giọng Microsoft (Edge hoặc Azure) để file MP3 xuất ra đồng nhất.
-    """
+
+async def synthesize(
+    text: str,
+    voice: str = DEFAULT_VOICE,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
+    allow_fallback: bool = True,
+    attempts: int = 3,
+) -> tuple[bytes, str, list]:
+    """Trả về (mp3_bytes, engine, word_timeline)."""
     text = text.strip()
     if not text:
         raise TTSError("Văn bản rỗng")
     if voice not in VOICE_IDS:
-        voice = DEFAULT_VOICE
+        voice = default_voice()
     text = prepare(text, voice) or text
     key = hashlib.sha1(f"{voice}|{rate}|{pitch}|{text}".encode()).hexdigest()
     hit = _cache.get(key)
     if hit:
         return hit[0], "cache", hit[1]
 
-    # 0) Giọng VieNeu chạy trên máy chủ
-    if voice.startswith("vn:"):
+    # 1) Giọng VieNeu chạy trực tiếp trên máy chủ
+    if voice.startswith("vn:") and VIENEU_ENABLED and not _vieneu_info.get("broken"):
         try:
-            data = await asyncio.to_thread(_vieneu_sync, text, voice[3:])
+            data = await asyncio.to_thread(_vieneu_sync, text, voice[3:], _rate_to_speed(rate))
             _cache.put(key, (data, []))
-            _stats["vieneu_ok"] = _stats.get("vieneu_ok", 0) + 1
+            _stats["vieneu_ok"] += 1
             return data, "vieneu", []
         except Exception as e:  # noqa: BLE001
-            _stats["vieneu_fail"] = _stats.get("vieneu_fail", 0) + 1
+            _stats["vieneu_fail"] += 1
             _note_error(e)
             log.exception("VieNeu lỗi")
             if not allow_fallback:
                 raise TTSError(f"Giọng VieNeu lỗi: {e}") from e
-            voice = DEFAULT_VOICE  # dùng tạm giọng Microsoft
+            voice = "vi-VN-HoaiMyNeural"
 
     last_exc: Exception | None = None
     async with _sem:
-        # 1) Edge (miễn phí)
+        # 2) Microsoft Edge Neural TTS
         if _edge_breaker.available():
-            # đã từng bị chặn: chỉ thử 1 lần để không làm người nghe phải chờ
             edge_tries = 1 if (_edge_breaker.half_open() and attempts <= 3) else attempts
         elif not allow_fallback:
-            # xuất MP3 (attempts lớn): kiên nhẫn chờ Edge; nghe trực tiếp: chỉ thử nhanh 1 lần
             edge_tries = 0 if AZURE_KEY else (attempts if attempts > 3 else 1)
         else:
             edge_tries = 1 if _edge_breaker.probe() else 0
@@ -342,9 +493,9 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", p
                 if i < edge_tries - 1:
                     await asyncio.sleep(min(8.0, 0.7 * (2 ** i)) + random.uniform(0, 0.5))
 
-        # 2) Azure chính thức (cùng giọng)
+        # 3) Azure chính thức (nếu có khoá)
         if AZURE_KEY:
-            for i in range(2):
+            for _ in range(2):
                 try:
                     data, words = await _azure(text, voice, rate, pitch)
                     _cache.put(key, (data, words))
@@ -357,9 +508,21 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", p
                     log.warning("azure lỗi: %s", e)
                     await asyncio.sleep(1)
 
-    # 3) Google (dự phòng cuối)
+    # 4) Khi Microsoft bị chặn trên Cloud: nếu là tiếng Việt và có VieNeu thì dùng VieNeu đúng giới tính
+    #    (Hoài My -> nữ Mỹ Duyên, Nam Minh -> nam Anh Khôi) thay vì rơi về giọng Google máy móc!
+    if allow_fallback and voice.startswith("vi-") and VIENEU_ENABLED and not _vieneu_info.get("broken"):
+        vn_alt = "Anh Khôi" if "NamMinh" in voice else "Mỹ Duyên"
+        try:
+            data = await asyncio.to_thread(_vieneu_sync, text, vn_alt, _rate_to_speed(rate))
+            _cache.put(key, (data, []))
+            _stats["vieneu_ok"] += 1
+            return data, "vieneu", []
+        except Exception as e:  # noqa: BLE001
+            log.warning("VieNeu dự phòng lỗi: %s", e)
+
+    # 5) Google Translate TTS (dự phòng cuối cùng)
     if allow_fallback:
-        lang = "vi" if voice.startswith("vi-") else "en"
+        lang = "vi" if voice.startswith(("vi-", "vn:")) else "en"
         try:
             data = await asyncio.to_thread(_gtts_sync, text, lang)
             _stats["google"] += 1
@@ -367,4 +530,6 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%", p
         except Exception as e:  # noqa: BLE001
             _note_error(e)
             log.warning("gTTS lỗi: %s", e)
-    raise TTSError(f"Dịch vụ giọng đọc đang bận, vui lòng thử lại sau ít phút. ({type(last_exc).__name__ if last_exc else ''})")
+    raise TTSError(
+        f"Dịch vụ giọng đọc đang bận, vui lòng thử lại sau ít phút. ({type(last_exc).__name__ if last_exc else ''})"
+    )

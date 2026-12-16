@@ -189,6 +189,8 @@ const Sheet = {
     return body;
   },
   close() {
+    if (previewAudio) { try { previewAudio.pause(); } catch (_) { /* */ } }
+    if (Device.ok && speechSynthesis.speaking && !P.playing) speechSynthesis.cancel();
     $('#sheet').hidden = true; $('#sheet-backdrop').hidden = true;
     const cb = this.onClose; this.onClose = null; cb && cb();
   },
@@ -534,16 +536,16 @@ const Device = {
 };
 const isDevice = () => (S.voice || '').startsWith('dev:');
 const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
-function allVoices() { return [...Device.list(), ...(CONFIG.voices || [])]; }
+function allVoices() { return [...(CONFIG.voices || []), ...Device.list()]; }
 /** Giọng máy chủ dùng khi cần tạo file âm thanh (tải về, xuất MP3). */
 function serverVoice() { return isDevice() ? CONFIG.default_voice : S.voice; }
 if (Device.ok) {
   Device.load();
   speechSynthesis.addEventListener?.('voiceschanged', () => { Device.load(); autoPickDeviceVoice(); UI.voiceLabel?.(); });
 }
-/** Lần đầu dùng trên máy tính có giọng Natural tiếng Việt -> tự chọn giọng đó (hay hơn giọng dự phòng). */
+/** Lần đầu dùng trên máy tính có giọng Natural tiếng Việt (khi máy chủ không có VieNeu) -> tự chọn giọng đó. */
 function autoPickDeviceVoice() {
-  if (S.voiceChosen || IS_MOBILE || !Device.ok) return;
+  if (S.voiceChosen || IS_MOBILE || !Device.ok || (CONFIG.default_voice || '').startsWith('vn:')) return;
   const v = Device.voices.find((x) => /^vi/i.test(x.lang) && /natural|online|neural/i.test(x.name));
   if (v && S.voice !== 'dev:' + v.voiceURI) { S.voice = 'dev:' + v.voiceURI; saveSettings(); }
 }
@@ -724,15 +726,17 @@ const P = {
     try {
       // luôn quét từ this.cur hiện tại (nếu người dùng nhảy chương thì đổi hướng tải ngay)
       while (this.playing && this.segs.length && !isDevice()) {
+        const isVn = (S.voice || '').startsWith('vn:');
+        const ahead = isVn ? 15 : 30;
         const base = this.cur;
-        const lim = Math.min(this.segs.length - 1, base + 30);
+        const lim = Math.min(this.segs.length - 1, base + ahead);
         let next = -1;
         for (let j = base + 1; j <= lim; j++) {
           if (!this.cache.has(this.key(j))) { next = j; break; }
         }
         if (next < 0) break;
         try {
-          const fast = Date.now() - (this.msDownAt || 0) < 5 * 60000;
+          const fast = !isVn && (Date.now() - (this.msDownAt || 0) < 5 * 60000);
           if (fast && next + 1 <= lim && !this.cache.has(this.key(next + 1))) {
             await Promise.all([this.fetchAudio(next), this.fetchAudio(next + 1)]);
           } else {
@@ -1531,10 +1535,10 @@ $('#btn-speed').onclick = () => {
 };
 
 const VOICE_GROUPS = {
-  device: 'Có sẵn trên máy này — miễn phí, tự nhiên (hợp nghe trên máy tính)',
-  ms: 'Máy chủ — nghe được khi khoá màn hình, tải về máy',
-  vieneu: 'VieNeu — giọng Việt tự nhiên (nhiều giọng miền Bắc)',
+  vieneu: '⭐ Giọng Việt truyền cảm (đọc truyện, kể chuyện, tin tức)',
+  ms: 'Microsoft — dự phòng & tải nhanh',
   en: 'Dành cho tài liệu tiếng Anh',
+  device: 'Giọng có sẵn trên thiết bị này (chỉ nghe khi mở màn hình)',
 };
 function voiceOptionsHTML() {
   let html = '', group = null;
@@ -1552,19 +1556,27 @@ let previewAudio;
 async function previewVoice(id) {
   try {
     const v = allVoices().find((x) => x.id === id);
-    const text = v.lang === 'vi' ? 'Xin chào, tôi sẽ đọc tài liệu cho bạn nghe với giọng đọc này.' : 'Hello, I will read your documents aloud with this voice.';
+    const text = v.lang === 'vi'
+      ? 'Xin chào, đây là giọng đọc truyền cảm dành cho sách và tài liệu của bạn.'
+      : 'Hello, I will read your documents aloud with this voice.';
     if (id.startsWith('dev:')) {
       const dv = Device.get(id); if (!dv) return;
+      if (previewAudio) previewAudio.pause();
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text); u.voice = dv; u.lang = dv.lang;
       speechSynthesis.speak(u);
       return;
     }
-    toast('Đang tải giọng mẫu...', 1500);
-    const res = await API.req('/api/tts', { json: { text, voice: id } });
+    if (Device.ok && speechSynthesis.speaking) speechSynthesis.cancel();
+    // Mở khoá phần tử Audio ngay trong thao tác chạm để iPhone Safari cho phép phát sau khi tải xong
+    if (!previewAudio) { previewAudio = new Audio(); previewAudio.playsInline = true; }
+    else previewAudio.pause();
+    try { previewAudio.src = SILENT_URL; const p = previewAudio.play(); p && p.catch(() => {}); } catch (_) { /* */ }
+    toast(`Đang tạo giọng mẫu ${v.name.split(' (')[0]}...`, 2500);
+    const res = await API.req('/api/tts', { json: { text, voice: id, fallback: !id.startsWith('vn:') } });
     const url = URL.createObjectURL(await res.blob());
-    if (previewAudio) previewAudio.pause();
-    previewAudio = new Audio(url); previewAudio.play();
+    previewAudio.src = url;
+    await previewAudio.play();
   } catch (e) { toast(e.message); }
 }
 function bindVoicePicker(body, after) {
@@ -1575,10 +1587,12 @@ function bindVoicePicker(body, after) {
     if (S.voice !== b.dataset.v) {
       const wasPlaying = P.playing;
       if (wasPlaying) P.pause();
-      S.voice = b.dataset.v; S.voiceChosen = true; saveSettings();
+      S.voice = b.dataset.v; S.voiceChosen = true; S.vnMigrated = true; saveSettings();
       P.clearCache(); P.spoken = new Map();
-      if (wasPlaying) P.play();
       UI.voiceLabel();
+      const picked = allVoices().find((x) => x.id === S.voice);
+      toast(`Đã chọn giọng: ${picked ? picked.name.split(' (')[0] : S.voice}`);
+      if (wasPlaying) P.play();
       if (isDevice() && IS_MOBILE) toast('Lưu ý: giọng trên thiết bị có thể dừng khi tắt màn hình điện thoại', 5000);
     }
     body.querySelectorAll('[data-v]').forEach((x) => x.classList.toggle('sel', x.dataset.v === S.voice));
@@ -1783,6 +1797,9 @@ $('#lib-settings').onclick = async () => {
     CONFIG = await API.json('/api/config');
   } catch (e) {
     toast('Không kết nối được máy chủ. Kiểm tra mạng rồi tải lại trang.', 8000);
+  }
+  if (!S.vnMigrated && (CONFIG.default_voice || '').startsWith('vn:')) {
+    S.voice = CONFIG.default_voice; S.vnMigrated = true; saveSettings();
   }
   if (!S.voice || (!S.voice.startsWith('dev:') && !CONFIG.voices.some((v) => v.id === S.voice))) { S.voice = CONFIG.default_voice; saveSettings(); }
   autoPickDeviceVoice();
