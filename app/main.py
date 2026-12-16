@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import tts
 from .extract import ExtractError, _tesseract_available, extract, extract_images
+from .policy import fetch_policies
 from .store import auto_category, store
 from .summarize import summarize_segments
 from .textproc import build_document
@@ -64,8 +65,9 @@ def _new_meta(doc: dict, filename: str) -> dict:
 
 def _save_doc(doc: dict, filename: str) -> dict:
     meta = _new_meta(doc, filename)
-    store.add(meta, {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]})
-    return meta
+    saved = store.add(meta, {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]})
+    doc["title"] = saved["title"]
+    return saved
 
 
 # ----------------------------------------------------------------------------- auth
@@ -329,7 +331,13 @@ class ProgressIn(BaseModel):
     opened: int | None = None
     title: str | None = Field(default=None, max_length=300)
     cat: str | None = Field(default=None, max_length=24)
+    cat_manual: bool | None = None
     fav: bool | None = None
+    series: str | None = Field(default=None, max_length=120)
+    series_manual: bool | None = None
+    vol: int | None = Field(default=None, ge=0, le=999)
+    code: str | None = Field(default=None, max_length=40)
+    sub: str | None = Field(default=None, max_length=180)
     bookmarks: list[dict] | None = None
     updated: int | None = None
 
@@ -363,6 +371,16 @@ async def library_import(body: ImportIn):
         return store.get_meta(m["id"])
     content = {"paragraphs": body.content["paragraphs"], "chapters": body.content.get("chapters", [])}
     return await asyncio.to_thread(store.add, m, content)
+
+
+class OrganizeIn(BaseModel):
+    deduplicate: bool = False
+
+
+@app.post("/api/library/organize", dependencies=[Depends(require_auth)])
+async def library_organize(body: OrganizeIn):
+    """Chuẩn hóa kho sách khoa học: sửa bảng mã TCVN3/VNI, gom Bộ sách & thứ tự Tập, phân loại tủ và gộp bản trùng."""
+    return await asyncio.to_thread(store.organize_library, body.deduplicate)
 
 
 class PronounceIn(BaseModel):
@@ -412,6 +430,150 @@ async def summarize_api(body: SummarizeIn):
         raise HTTPException(400, "Không có nội dung để tóm tắt")
     return await asyncio.to_thread(
         summarize_segments, body.segments, body.headings, body.title.strip() or "Tài liệu", body.max_points
+    )
+
+
+# ----------------------------------------------------------------------------- chính sách mới, tìm kiếm chéo, so sánh, xuất Word, chia sẻ chỉ-nghe
+@app.get("/api/policies", dependencies=[Depends(require_auth)])
+async def policies_api(kind: str = "new", q: str = ""):
+    items = await asyncio.to_thread(fetch_policies, kind, q[:150])
+    return {"items": items}
+
+
+class LibSearchIn(BaseModel):
+    q: str = Field(..., min_length=2, max_length=150)
+
+
+@app.post("/api/library/search", dependencies=[Depends(require_auth)])
+async def library_search_api(body: LibSearchIn):
+    hits = await asyncio.to_thread(store.search_all, body.q)
+    return {"results": hits}
+
+
+class CompareIn(BaseModel):
+    base_id: str
+    target_id: str
+
+
+@app.post("/api/library/compare", dependencies=[Depends(require_auth)])
+async def library_compare_api(body: CompareIn):
+    if body.base_id == body.target_id:
+        raise HTTPException(400, "Hãy chọn 2 tài liệu khác nhau để so sánh")
+    res = await asyncio.to_thread(store.compare_docs, body.base_id, body.target_id)
+    if res is None:
+        raise HTTPException(404, "Không tìm thấy nội dung 1 trong 2 tài liệu trên máy chủ")
+    return res
+
+
+class DocxExportIn(BaseModel):
+    title: str = Field(default="Sổ tay đề cương", max_length=250)
+    points: list[str] = Field(default_factory=list, max_length=100)
+    metrics: list[str] = Field(default_factory=list, max_length=100)
+    bookmarks: list[dict] = Field(default_factory=list, max_length=500)
+
+
+def _build_docx_bytes(body: DocxExportIn) -> bytes:
+    import io as _io
+    import docx
+
+    d = docx.Document()
+    d.add_heading(body.title, level=0)
+    color_names = {
+        "yellow": "Luận điểm trọng tâm",
+        "blue": "Số liệu & Mốc thời gian",
+        "green": "Quy định / Chính sách mới",
+        "red": "Lưu ý / Câu hỏi ôn tập",
+    }
+    if body.points:
+        d.add_heading("I. Luận điểm cốt lõi", level=1)
+        for idx, pt in enumerate(body.points, 1):
+            d.add_paragraph(f"{idx}. {pt}")
+    if body.metrics:
+        d.add_heading("II. Con số, chỉ tiêu & mốc quan trọng", level=1)
+        for m in body.metrics:
+            d.add_paragraph(m, style="List Bullet")
+    if body.bookmarks:
+        d.add_heading("III. Các đoạn đánh dấu & ghi chú nghiên cứu", level=1)
+        for idx, b in enumerate(body.bookmarks, 1):
+            tag = color_names.get(str(b.get("color") or "yellow"), "Đánh dấu")
+            chap = str(b.get("chapter") or "").strip()
+            clock = str(b.get("clock") or "").strip()
+            p_head = d.add_paragraph()
+            run_h = p_head.add_run(f"#{idx} [{tag}]" + (f" — {chap}" if chap else "") + (f" ({clock})" if clock else ""))
+            run_h.bold = True
+            note = str(b.get("note") or "").strip()
+            if note:
+                p_note = d.add_paragraph()
+                r_n = p_note.add_run(f"Ghi chú: {note}")
+                r_n.italic = True
+            txt = str(b.get("text") or "").strip()
+            if txt:
+                d.add_paragraph(f"“{txt}”")
+    buf = _io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+@app.post("/api/export-docx", dependencies=[Depends(require_auth)])
+async def export_docx_api(body: DocxExportIn):
+    raw = await asyncio.to_thread(_build_docx_bytes, body)
+    fname = _safe_name(f"De-cuong-{body.title}") + ".docx"
+    return Response(
+        content=raw,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{urllib_parse_quote(fname)}"},
+    )
+
+
+def urllib_parse_quote(s: str) -> str:
+    from urllib.parse import quote
+
+    return quote(s)
+
+
+def _share_sig(doc_id: str) -> str:
+    secret = (APP_PASSWORD or "nghe-tai-lieu-open").encode()
+    return hmac.new(secret, f"share-v1:{doc_id}".encode(), hashlib.sha256).hexdigest()[:20]
+
+
+@app.post("/api/share/{doc_id}", dependencies=[Depends(require_auth)])
+async def create_share_link(doc_id: str):
+    if not store.get_meta(doc_id):
+        raise HTTPException(404, "Không tìm thấy tài liệu trên máy chủ")
+    return {"doc_id": doc_id, "sig": _share_sig(doc_id)}
+
+
+@app.get("/api/share/{doc_id}")
+async def get_shared_doc(doc_id: str, s: str = ""):
+    if not s or not hmac.compare_digest(s, _share_sig(doc_id)):
+        raise HTTPException(403, "Đường link chia sẻ không hợp lệ hoặc đã hết hiệu lực")
+    meta = store.get_meta(doc_id)
+    content = await asyncio.to_thread(store.get_content, doc_id)
+    if not meta or not content:
+        raise HTTPException(404, "Tài liệu không còn tồn tại")
+    safe_meta = {k: meta.get(k) for k in ("id", "title", "ext", "chars", "segCount", "cat", "series", "vol", "code", "sub")}
+    return {"meta": safe_meta, "content": content}
+
+
+@app.post("/api/share/{doc_id}/tts")
+async def shared_doc_tts(doc_id: str, body: TTSIn, s: str = ""):
+    if not s or not hmac.compare_digest(s, _share_sig(doc_id)):
+        raise HTTPException(403, "Đường link chia sẻ không hợp lệ")
+    try:
+        audio, engine, words = await tts.synthesize(
+            body.text, body.voice, _rate_str(body.rate), allow_fallback=body.fallback, attempts=3, tone=body.tone
+        )
+    except tts.TTSError as e:
+        raise HTTPException(503, str(e)) from e
+    return Response(
+        content=audio,
+        media_type="audio/mpeg",
+        headers={
+            "X-Engine": engine,
+            "X-Words": json.dumps(words, separators=(",", ":")),
+            "Access-Control-Expose-Headers": "X-Engine, X-Words",
+            "Cache-Control": "private, max-age=86400",
+        },
     )
 
 

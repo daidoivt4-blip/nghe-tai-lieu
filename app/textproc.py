@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from .catalog import fix_legacy_encoding, repair_stored_content
+
 # Ký tự điều khiển / vô hình hay gặp trong PDF, Word
 _INVISIBLE = re.compile(r"[\u00ad\u200b\u200c\u200d\u2060\ufeff\u0000-\u0008\u000b\u000c\u000e-\u001f]")
 _LEADERS = re.compile(r"(?:\s*[.·…_\-–]\s*){4,}")  # "Chương 1 ........ 5"
@@ -182,6 +184,12 @@ def build_document(blocks: list[dict], title: str) -> dict:
 
     Trả về {title, paragraphs:[{k, s:[seg...]}], chapters:[{title, p, l}], chars}
     """
+    # Tự động nhận diện & chuyển font cũ TCVN3 (.VnTime/.VnTimeH) hoặc VNI-Windows sang Unicode chuẩn trước khi tách câu
+    sample_raw = "\n".join(str(b.get("text", "")) for b in blocks[:80])
+    _, legacy_mode = fix_legacy_encoding(sample_raw)
+    if legacy_mode:
+        title = fix_legacy_encoding(title, force_mode=legacy_mode)[0]
+
     paragraphs: list[dict] = []
     chapters: list[dict] = []
     total = 0
@@ -189,7 +197,10 @@ def build_document(blocks: list[dict], title: str) -> dict:
     major_seen = False
     sect_seen = False
     for b in blocks:
-        raw_text = normalize_text(b.get("text", "")).strip()
+        btxt = str(b.get("text", ""))
+        if legacy_mode:
+            btxt = fix_legacy_encoding(btxt, force_mode=legacy_mode)[0]
+        raw_text = normalize_text(btxt).strip()
         is_bullet = bool(_BULLETS.match(raw_text))
         text = clean_paragraph(raw_text)
         if is_noise(text):
@@ -228,4 +239,10 @@ def build_document(blocks: list[dict], title: str) -> dict:
         else:
             paragraphs.append({"k": "p", "s": segs})
         total += len(text)
-    return {"title": title, "paragraphs": paragraphs, "chapters": chapters, "chars": total}
+    doc = {"title": title, "paragraphs": paragraphs, "chapters": chapters, "chars": total}
+    repaired, did_repair = repair_stored_content(doc)
+    if did_repair:
+        doc["paragraphs"] = repaired["paragraphs"]
+        doc["chapters"] = repaired["chapters"]
+        doc["chars"] = repaired["chars"]
+    return doc

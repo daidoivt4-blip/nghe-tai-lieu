@@ -46,6 +46,8 @@
     <symbol id="i-camera" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 7h3l2-2.5h6L17 7h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.6" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
     <symbol id="i-sparkle" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2Zm7 13l1.1 2.9L23 19l-2.9 1.1L19 23l-1.1-2.9L15 19l2.9-1.1L19 15ZM5 15l.9 2.1L8 18l-2.1.9L5 21l-.9-2.1L2 18l2.1-.9L5 15Z"/></symbol>
     <symbol id="i-chart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 20V11m7 9V4m7 16v-7"/></symbol>
+    <symbol id="i-law" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v18M5 21h14M4 7h16M6 7l-3 6a3 3 0 0 0 6 0L6 7Zm12 0-3 6a3 3 0 0 0 6 0l-3-6Z"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 6l-4-4-4 4M12 2v13"/></symbol>
   </defs>
 </svg>
 
@@ -72,34 +74,51 @@
   </header>
   <main class="lib-main">
     <div class="hero" id="drop-zone">
-      <h2>Tải tài liệu lên để nghe</h2>
-      <p class="muted">PDF, Word (.doc, .docx), sách EPUB/FB2, PowerPoint, chụp nhiều trang sách giấy, bài báo từ link — AI đọc giọng tiếng Việt tự nhiên</p>
+      <h2>Tải tài liệu lên hoặc nghe Chính sách & Luật mới</h2>
+      <p class="muted">PDF, Word, Excel (.xlsx), gói .ZIP, EPUB, chụp trang sách, hoặc lấy trực tiếp Chính sách · Luật · Nghị quyết mới nhất để nghe ngay</p>
       <div class="hero-actions">
         <label class="btn primary big">
-          <svg><use href="#i-upload"/></svg> Chọn file
-          <input id="file-input" type="file" accept=".pdf,.docx,.doc,.rtf,.odt,.pptx,.epub,.fb2,.txt,.md,.html,.htm,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/epub+zip,text/plain,image/*" multiple hidden>
+          <svg><use href="#i-upload"/></svg> Tải file lên nghe
+          <input id="file-input" type="file" accept=".pdf,.docx,.doc,.rtf,.odt,.pptx,.xlsx,.csv,.zip,.epub,.fb2,.txt,.md,.html,.htm,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/zip,application/epub+zip,text/plain,text/csv,image/*" multiple hidden>
         </label>
+        <button class="btn policy-btn big" id="btn-policies"><svg><use href="#i-law"/></svg> Chính sách & Luật mới</button>
         <button class="btn ghost big" id="btn-scan"><svg><use href="#i-camera"/></svg> Chụp sách</button>
         <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán chữ / link</button>
       </div>
     </div>
     <div id="goal-bar" class="goal-card" hidden></div>
     <div id="job-list"></div>
-    <div class="section-title"><h3>Thư viện tổng hợp</h3><span id="lib-count" class="muted"></span></div>
+    <div id="lib-spotlight" class="spotlight-wrap" hidden></div>
+    <div class="section-title">
+      <div>
+        <h3>Kho sách & Văn bản khoa học</h3>
+        <span id="lib-count" class="muted" style="font-size:13px"></span>
+      </div>
+      <button class="org-btn" id="btn-organize" type="button" hidden title="Chuẩn hóa tên sách, gom Bộ sách, sửa bảng mã cũ và gộp bản trùng">
+        <svg><use href="#i-sparkle"/></svg> Chuẩn hóa kho
+      </button>
+    </div>
     <div id="lib-shelves" class="shelves" hidden></div>
     <div id="lib-toolbar" class="lib-toolbar" hidden>
       <div class="search-box">
         <svg><use href="#i-search"/></svg>
-        <input id="lib-q" type="text" placeholder="Tìm theo tên tài liệu, chủ đề..." autocomplete="off">
+        <input id="lib-q" type="text" placeholder="Tìm tên sách, số hiệu (80-NQ/TW), bộ sách hoặc nội dung..." autocomplete="off">
         <button id="lib-q-clear" class="q-clear" type="button" hidden aria-label="Xoá tìm kiếm">✕</button>
       </div>
       <select id="lib-sort" class="lib-sort" aria-label="Sắp xếp">
+        <option value="scientific">Khoa học (Tủ & Tập)</option>
         <option value="recent">Mới nghe</option>
         <option value="added">Mới thêm</option>
-        <option value="title">Tên A–Z</option>
+        <option value="title">Tên A–Z (Tập 1→15)</option>
         <option value="len">Thời lượng</option>
       </select>
+      <div id="lib-views" class="view-sw" role="group" aria-label="Kiểu hiển thị kho sách">
+        <button type="button" data-lview="grouped" title="Gom theo Tủ chuyên ngành & Bộ sách">🗂️</button>
+        <button type="button" data-lview="grid" title="Giá sách bìa trực quan">▤</button>
+        <button type="button" data-lview="table" title="Mục lục tra cứu học thuật">☰</button>
+      </div>
     </div>
+    <div id="lib-deep" class="deep-box" hidden></div>
     <div id="doc-list" class="doc-list"></div>
     <div id="lib-empty" class="empty" hidden>
       <svg><use href="#i-headphones"/></svg>
@@ -168,6 +187,28 @@
       <button class="chip" id="btn-voice" aria-label="Giọng đọc"><svg><use href="#i-headphones"/></svg><span id="voice-label"></span></button>
     </div>
   </footer>
+</section>
+
+<!-- ============== CHẾ ĐỘ LÁI XE / KHÔNG CẦN NHÌN MÀN HÌNH ============== -->
+<section id="drive-view" class="drive-view" hidden>
+  <div class="drive-top">
+    <span class="drive-badge">🚗 Chế độ Lái xe · Đi đường</span>
+    <button class="btn ghost" id="drive-close" style="color:#fff;border-color:rgba(255,255,255,.3)">Thoát ✕</button>
+  </div>
+  <div class="drive-body" id="drive-tap">
+    <div id="drive-chap" class="drive-chap"></div>
+    <div id="drive-text" class="drive-text">Chạm vào giữa màn hình để Phát / Tạm dừng</div>
+  </div>
+  <div class="drive-btns">
+    <button id="drive-rew" class="drive-btn">⏪ -15s</button>
+    <button id="drive-play" class="drive-btn main">▶ / ⏸</button>
+    <button id="drive-fwd" class="drive-btn">+15s ⏩</button>
+  </div>
+  <div class="drive-sub">
+    <button id="drive-prev" class="drive-sm">⏮ Câu trước</button>
+    <button id="drive-bm" class="drive-sm gold">🔖 Đánh dấu nhanh</button>
+    <button id="drive-next" class="drive-sm">Câu sau ⏭</button>
+  </div>
 </section>
 
 <!-- ============== BOTTOM SHEET ============== -->

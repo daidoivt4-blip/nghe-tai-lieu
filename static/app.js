@@ -34,7 +34,8 @@ function fmtDate(ts) {
 const S = Object.assign(
   {
     voice: '', speed: 1, theme: 'auto', fs: 19, mode: 'cont', preferMS: true,
-    karaoke: true, naturalPause: true, readFootnotes: false, libShelf: 'all', libSort: 'recent',
+    karaoke: true, naturalPause: true, readFootnotes: false,
+    libShelf: 'all', libSort: 'scientific', libView: 'grouped',
     dualVoice: false, headVoice: '', tone: 'normal', bgSound: 'off', bgVol: 0.14,
   },
   JSON.parse(localStorage.getItem('nt_settings') || '{}')
@@ -58,22 +59,38 @@ function highlightMatch(text, q) {
     + esc(chars.slice(idx + len).join(''));
 }
 
+const VI_COLLATOR = new Intl.Collator('vi', { numeric: true, sensitivity: 'base' });
+
 const CATS = {
-  book: { label: 'Sách', short: 'Sách', icon: '📚' },
-  study: { label: 'Ôn thi · Học tập', short: 'Ôn thi', icon: '🎓' },
-  law: { label: 'Nghị quyết · Luật', short: 'Nghị quyết · Luật', icon: '⚖️' },
-  article: { label: 'Bài viết · Tài liệu', short: 'Bài viết', icon: '📄' },
+  theory:  { label: 'Tủ Lý luận · Tư tưởng', short: 'Lý luận · Tư tưởng', icon: '🏛️', order: 1 },
+  law:     { label: 'Tủ Nghị quyết · Pháp luật', short: 'Nghị quyết · Luật', icon: '⚖️', order: 2 },
+  study:   { label: 'Tủ Học tập · Ôn thi', short: 'Học tập · Ôn thi', icon: '🎓', order: 3 },
+  book:    { label: 'Tủ Sách · Chuyên khảo', short: 'Sách · Chuyên khảo', icon: '📚', order: 4 },
+  article: { label: 'Tủ Bài viết · Phân tích', short: 'Bài viết', icon: '📄', order: 5 },
 };
 function guessCat(d) {
   if (d && d.cat && CATS[d.cat]) return d.cat;
   const t = String(d?.title || '');
+  const ft = foldVi(t + ' ' + (d?.series || ''));
   const e = String(d?.ext || '').toLowerCase();
-  if (/\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|nq[-/]|nđ[-/])\b/i.test(t)
-      || /\b(nghi quyet|nghi dinh|thong tu|quyet dinh|chi thi)\b/i.test(foldVi(t))) return 'law';
-  if (/\b(ôn thi|ôn tập|câu hỏi|đề cương|bài giảng|giáo trình|chuyên đề|bài tập|trắc nghiệm|lý luận)\b/i.test(t)
-      || /\b(on thi|bo \d+ cau|cau hoi|de cuong|giao trinh)\b/i.test(foldVi(t))) return 'study';
-  if (['epub', 'fb2'].includes(e) || (d?.chars || 0) >= 120000 || /\b(sách|tiểu thuyết|truyện|hồi ký|tuyển tập)\b/i.test(t)) return 'book';
+  if (/\b(on thi|on tap|cau hoi|bo \d+ cau|de cuong|bai giang|giao trinh|trac nghiem|boi duong)\b/i.test(ft)) return 'study';
+  if (/\b(nghi quyet|nghi dinh|luat|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che|quy dinh)\b/i.test(ft)
+      || /\b(nq|nd|qd|tt|ct|kl)[-/]/i.test(t)) return 'law';
+  if (/\b(ho chi minh toan tap|mac\s*-\s*lenin|tu tuong ho chi minh|chu nghia xa hoi|cnxh|ly luan chinh tri|xay dung dang|tong bi thu|van kien dai hoi)\b/i.test(ft)) return 'theory';
+  if (['epub', 'fb2'].includes(e) || (d?.chars || 0) >= 100000 || /\b(sach|tieu thuyet|truyen|hoi ky|tuyen tap|toan tap|chuyen khao|tap \d{1,2})\b/i.test(ft)) return 'book';
   return 'article';
+}
+function inferSeries(d) {
+  if (d?.series) return { series: d.series, vol: +d.vol || 0 };
+  const t = String(d?.title || '');
+  const ft = foldVi(t).replace('taptap', 'tap tap');
+  if (ft.includes('ho chi minh toan tap')) {
+    const m = ft.match(/tap\s*(\d{1,2})\b/);
+    return { series: 'Hồ Chí Minh Toàn tập', vol: m ? +m[1] : 0 };
+  }
+  const ms = t.match(/^(.{4,85}?)\s*(?:[-–—:|,]\s*|\s+)(?:tập|quyển|phần)\s+(\d{1,3})\b/i);
+  if (ms) return { series: ms[1].trim(), vol: +ms[2] };
+  return { series: '', vol: +d?.vol || 0 };
 }
 function saveSettings() { localStorage.setItem('nt_settings', JSON.stringify(S)); }
 function applyTheme() {
@@ -167,42 +184,91 @@ function flattenSegs(content) {
 const Cover = {
   cache: new Map(),
   hash(s) { let h = 2166136261; for (const c of s) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; },
+  invalidate(id) {
+    for (const k of this.cache.keys()) if (k === id || k.startsWith(id + '|')) this.cache.delete(k);
+  },
   get(meta) {
     if (!meta) return '';
-    if (this.cache.has(meta.id)) return this.cache.get(meta.id);
-    const S2 = 512, cv = document.createElement('canvas'); cv.width = cv.height = S2;
+    const cat = guessCat(meta);
+    const { series, vol } = inferSeries(meta);
+    const ckey = `${meta.id}|${meta.title}|${cat}|${vol}|${meta.code || ''}`;
+    if (this.cache.has(ckey)) return this.cache.get(ckey);
+    const W = 384, H = 512, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     const g = cv.getContext('2d');
-    const h = this.hash(meta.title || meta.id), h1 = h % 360, h2 = (h1 + 40 + (h >> 9) % 80) % 360;
-    const grad = g.createLinearGradient(0, 0, S2, S2);
-    grad.addColorStop(0, `hsl(${h1} 65% 42%)`); grad.addColorStop(1, `hsl(${h2} 70% 30%)`);
-    g.fillStyle = grad; g.fillRect(0, 0, S2, S2);
-    g.globalAlpha = 0.13; g.fillStyle = '#fff';
-    g.beginPath(); g.arc(S2 * 0.85, S2 * 0.18, S2 * 0.32, 0, Math.PI * 2); g.fill();
-    g.beginPath(); g.arc(S2 * 0.1, S2 * 0.95, S2 * 0.28, 0, Math.PI * 2); g.fill();
-    g.globalAlpha = 1;
-    // nhãn loại file
-    g.fillStyle = 'rgba(255,255,255,.92)'; g.font = '700 30px "Be Vietnam Pro", system-ui, sans-serif';
-    g.fillText((meta.ext || 'text').toUpperCase().slice(0, 4), 40, 70);
-    // tiêu đề xuống dòng
-    const words = String(meta.title || '').split(/\s+/);
-    let size = 58; const lines = [];
+    const h = this.hash(meta.title || meta.id);
+
+    // Bảng màu chuyên ngành học thuật & pháp quy
+    let c0, c1, accent = '#fcd34d', headTag = (meta.ext || 'VĂN BẢN').toUpperCase().slice(0, 8);
+    if (cat === 'theory') {
+      c0 = '#991b1b'; c1 = '#450a0a'; accent = '#fbbf24';
+      headTag = series ? 'BỘ SÁCH KINH ĐIỂN' : 'LÝ LUẬN · TƯ TƯỞNG';
+    } else if (cat === 'law') {
+      c0 = '#1e3a8a'; c1 = '#0f172a'; accent = '#fcd34d';
+      headTag = meta.code || 'VĂN BẢN PHÁP QUY';
+    } else if (cat === 'study') {
+      c0 = '#065f46'; c1 = '#022c22'; accent = '#6ee7b7';
+      headTag = 'HỌC TẬP · ÔN THI';
+    } else if (cat === 'book') {
+      const h1 = (h % 260) + 15;
+      c0 = `hsl(${h1} 58% 36%)`; c1 = `hsl(${(h1 + 28) % 360} 65% 22%)`; accent = '#fde68a';
+      headTag = series ? 'BỘ SÁCH' : 'SÁCH CHUYÊN KHẢO';
+    } else {
+      const h1 = 195 + (h % 70);
+      c0 = `hsl(${h1} 62% 38%)`; c1 = `hsl(${h1 + 20} 68% 24%)`; accent = '#a5f3fc';
+    }
+
+    const grad = g.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, c0); grad.addColorStop(1, c1);
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+
+    // Gáy sách & khung viền học thuật
+    g.fillStyle = 'rgba(0,0,0,.22)'; g.fillRect(0, 0, 18, H);
+    g.fillStyle = 'rgba(255,255,255,.12)'; g.fillRect(18, 0, 2, H);
+    g.strokeStyle = 'rgba(255,255,255,.22)'; g.lineWidth = 2;
+    g.strokeRect(30, 22, W - 46, H - 44);
+
+    // Nhãn đầu trang bìa
+    g.fillStyle = accent;
+    g.font = '700 18px "Be Vietnam Pro", system-ui, sans-serif';
+    g.fillText(headTag.slice(0, 22), 44, 56);
+    g.fillStyle = 'rgba(255,255,255,.24)';
+    g.fillRect(44, 68, W - 76, 2);
+
+    // Huy hiệu TẬP X nổi bật (cho sách nhiều tập)
+    if (vol > 0) {
+      g.fillStyle = accent;
+      g.beginPath(); g.roundRect?.(44, 84, 108, 36, 8) || g.rect(44, 84, 108, 36); g.fill();
+      g.fillStyle = '#111827';
+      g.font = '800 20px "Be Vietnam Pro", system-ui, sans-serif';
+      g.fillText(`TẬP ${vol}`, 58, 109);
+    }
+
+    // Tiêu đề sách
+    let displayTitle = String(meta.title || '');
+    if (series && vol > 0 && displayTitle.startsWith(series)) {
+      const rest = displayTitle.slice(series.length).replace(/^[\s—–\-:|]+/, '').trim();
+      displayTitle = series + (rest ? ' · ' + rest : '');
+    }
+    const words = displayTitle.split(/\s+/);
+    let size = 40; const lines = [];
     for (;;) {
       g.font = `700 ${size}px "Be Vietnam Pro", system-ui, sans-serif`;
       lines.length = 0; let line = '';
       for (const w of words) {
         const test = line ? line + ' ' + w : w;
-        if (g.measureText(test).width > S2 - 80 && line) { lines.push(line); line = w; } else line = test;
+        if (g.measureText(test).width > W - 82 && line) { lines.push(line); line = w; } else line = test;
       }
       if (line) lines.push(line);
-      if (lines.length <= 5 || size <= 34) break;
-      size -= 6;
+      if (lines.length <= 6 || size <= 24) break;
+      size -= 3;
     }
     const shown = lines.slice(0, 6);
-    let y = S2 - 50 - (shown.length - 1) * size * 1.18;
+    let y = H - 56 - (shown.length - 1) * size * 1.22;
     g.fillStyle = '#fff';
-    for (const l of shown) { g.fillText(l, 40, y); y += size * 1.18; }
-    const url = cv.toDataURL('image/jpeg', 0.86);
-    this.cache.set(meta.id, url);
+    for (const l of shown) { g.fillText(l, 44, y); y += size * 1.22; }
+
+    const url = cv.toDataURL('image/jpeg', 0.87);
+    this.cache.set(ckey, url);
     return url;
   },
 };
@@ -259,7 +325,11 @@ $('#login-form').onsubmit = async (e) => {
 };
 
 /* ============================================================= SYNC */
-const SERVER_FIELDS = ['id', 'title', 'ext', 'added', 'chars', 'segCount', 'pos', 'finished', 'updated', 'opened', 'cat', 'fav', 'bookmarks'];
+const SERVER_FIELDS = [
+  'id', 'title', 'ext', 'added', 'chars', 'segCount', 'pos', 'finished',
+  'updated', 'opened', 'cat', 'cat_manual', 'fav', 'bookmarks',
+  'series', 'series_manual', 'vol', 'code', 'sub', 'cver',
+];
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => k in o).map((k) => [k, o[k]]));
 const Sync = {
   online: false,
@@ -290,8 +360,16 @@ const Sync = {
         continue;
       }
       server.delete(l.id);
+      if ((s.cver || 0) > (l.cver || 0) && Reader.meta?.id !== l.id) {
+        // máy chủ vừa sửa bảng mã TCVN3/VNI hoặc chuẩn hóa lại mục lục -> xoá bản nội dung cũ trên trình duyệt để nạp bản sạch
+        await DB.del('contents', l.id);
+        Cover.invalidate(l.id);
+      }
       if (Reader.meta?.id === l.id) continue; // đang mở trên máy này -> máy này là mới nhất
-      if ((s.updated || 0) > (l.updated || 0)) await DB.put('docs', Object.assign(l, pick(s, SERVER_FIELDS), { synced: true }));
+      if ((s.updated || 0) > (l.updated || 0)) {
+        Cover.invalidate(l.id);
+        await DB.put('docs', Object.assign(l, pick(s, SERVER_FIELDS), { synced: true }));
+      }
       else if ((l.updated || 0) > (s.updated || 0)) this.push(l);
       else if (!l.synced) { l.synced = true; await DB.put('docs', l); }
     }
@@ -300,7 +378,10 @@ const Sync = {
   },
   /** Gửi vị trí đang nghe / đánh dấu lên máy chủ (gom lại, tối đa 1 lần / 4 giây). */
   push(meta, now) {
-    this.pending.set(meta.id, pick(meta, ['pos', 'finished', 'opened', 'title', 'cat', 'fav', 'bookmarks', 'updated']));
+    this.pending.set(
+      meta.id,
+      pick(meta, ['pos', 'finished', 'opened', 'title', 'cat', 'cat_manual', 'fav', 'series', 'series_manual', 'vol', 'code', 'sub', 'bookmarks', 'updated'])
+    );
     clearTimeout(this.timer);
     if (now) this.flush(true); else this.timer = setTimeout(() => this.flush(), 4000);
   },
@@ -315,9 +396,10 @@ const Sync = {
   },
 };
 
-/* ============================================================= LIBRARY */
+/* ============================================================= LIBRARY (KHO SÁCH KHOA HỌC) */
 const Library = {
   query: '',
+  openSeries: new Set(),
   async show() {
     show('library');
     if (location.hash) history.replaceState(null, '', location.pathname);
@@ -326,12 +408,224 @@ const Library = {
     await this.render();
     if (await Sync.pull()) { await this.render(); Stats.renderBanner(); }
   },
-  matchShelf(d, shelf) {
+  matchShelf(d, shelf, seriesCounts = null) {
     if (shelf === 'all') return true;
+    if (shelf === 'series') {
+      const s = inferSeries(d).series;
+      return !!(s && (!seriesCounts || (seriesCounts.get(s) || 0) >= 2 || d.series_manual));
+    }
     if (shelf === 'reading') return !d.finished && (d.pos || 0) > 0;
     if (shelf === 'fav') return !!d.fav;
     if (shelf === 'dl') return !!(d.dl && d.dl.done > 0);
     return guessCat(d) === shelf;
+  },
+  matchQuery(d, fq) {
+    if (!fq) return true;
+    const { series, vol } = inferSeries(d);
+    const hay = foldVi(`${d.title || ''} ${d.sub || ''} ${series} ${d.code || ''} ${vol ? 'tap ' + vol : ''}`);
+    return hay.includes(fq);
+  },
+  sortDocs(arr, sortBy, curShelf, fq) {
+    return arr.sort((a, b) => {
+      if (!!b.fav !== !!a.fav && curShelf === 'all' && !fq && sortBy !== 'title') return b.fav ? 1 : -1;
+      if (sortBy === 'scientific') {
+        const ca = (CATS[guessCat(a)] || CATS.article).order, cb = (CATS[guessCat(b)] || CATS.article).order;
+        if (ca !== cb) return ca - cb;
+        const sa = inferSeries(a), sb = inferSeries(b);
+        if (sa.series && sa.series === sb.series && sa.vol !== sb.vol) return (sa.vol || 9999) - (sb.vol || 9999);
+        if (sa.series !== sb.series && (sa.series || sb.series)) {
+          if (sa.series && sb.series) return VI_COLLATOR.compare(sa.series, sb.series);
+          return sa.series ? -1 : 1;
+        }
+        return VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+      }
+      if (sortBy === 'added') return (b.added || 0) - (a.added || 0);
+      if (sortBy === 'title') {
+        const sa = inferSeries(a), sb = inferSeries(b);
+        if (sa.series && sa.series === sb.series && sa.vol !== sb.vol) return (sa.vol || 9999) - (sb.vol || 9999);
+        return VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+      }
+      if (sortBy === 'len') return (b.chars || 0) - (a.chars || 0);
+      return (b.opened || b.added || 0) - (a.opened || a.added || 0);
+    });
+  },
+  renderSpotlight(allDocs, fq, curShelf) {
+    const wrap = $('#lib-spotlight');
+    if (!wrap) return;
+    if (fq || (curShelf !== 'all' && curShelf !== 'reading')) { wrap.hidden = true; return; }
+    const active = allDocs
+      .filter((d) => !d.finished && ((d.pos || 0) > 0 || Reader.meta?.id === d.id))
+      .sort((a, b) => (b.updated || b.opened || 0) - (a.updated || a.opened || 0))
+      .slice(0, 2);
+    if (!active.length) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    wrap.innerHTML = `<div class="spot-head">🎧 Tiếp tục nghiên cứu</div>
+      <div class="spot-grid">${active.map((d) => {
+        const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
+        const remSec = Math.max(30, ((d.chars || 0) * (1 - pct / 100)) / CHARS_PER_SEC);
+        return `<div class="spot-card" data-spot-open="${esc(d.id)}">
+          <img class="spot-cover" alt="" src="${Cover.get(d)}">
+          <div class="spot-info">
+            <div class="spot-title">${esc(d.title)}</div>
+            <div class="spot-sub">${d.sub ? esc(d.sub) + ' · ' : ''}Đã nghe ${pct}% · còn ~${fmtDur(remSec)}</div>
+            <div class="doc-bar"><i style="width:${Math.max(3, pct)}%"></i></div>
+          </div>
+          <button type="button" class="spot-go" data-spot-play="${esc(d.id)}">▶ Tiếp</button>
+        </div>`;
+      }).join('')}</div>`;
+  },
+  docCardHTML(d, fq) {
+    const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
+    const status = d.finished ? 'Đã hoàn thành' : pct > 0 ? `Đã nghe ${pct}%` : 'Chưa nghe';
+    const playing = Reader.meta?.id === d.id;
+    const cat = CATS[guessCat(d)] || CATS.article;
+    const bmCnt = Array.isArray(d.bookmarks) ? d.bookmarks.length : 0;
+    const { series, vol } = inferSeries(d);
+    return `<div class="doc-card ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
+      <img class="doc-cover" alt="" src="${Cover.get(d)}">
+      <div class="doc-info">
+        <div class="doc-title">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
+        ${d.sub ? `<div class="doc-sub">${fq ? highlightMatch(d.sub, this.query) : esc(d.sub)}</div>` : ''}
+        <div class="doc-meta">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)} · ${status} · ${fmtDate(d.opened || d.added)}</div>
+        <div class="doc-badges">
+          ${d.fav ? '<span class="badge fav">⭐ Trọng tâm</span>' : ''}
+          ${d.code ? `<span class="badge code">${esc(d.code)}</span>` : ''}
+          ${vol > 0 ? `<span class="badge vol">Tập ${vol}</span>` : ''}
+          ${series && !vol ? `<span class="badge vol">📦 ${esc(series.slice(0, 28))}</span>` : ''}
+          <span class="badge">${cat.icon} ${esc(cat.short)}</span>
+          ${bmCnt ? `<span class="badge bm">🔖 ${bmCnt} đánh dấu</span>` : ''}
+        </div>
+        <div class="doc-dl" data-dl="${esc(d.id)}">${Offline.label(d)}</div>
+        <div class="doc-bar"><i style="width:${d.finished ? 100 : pct}%"></i></div>
+      </div>
+      <button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn tài liệu"><svg><use href="#i-more"/></svg></button>
+    </div>`;
+  },
+  seriesBoxHTML(seriesName, vols, fq) {
+    const sorted = [...vols].sort((a, b) => {
+      const va = inferSeries(a).vol || 9999, vb = inferSeries(b).vol || 9999;
+      return va !== vb ? va - vb : VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+    });
+    const isOpen = !!fq || this.openSeries.has(seriesName);
+    const totalChars = sorted.reduce((a, x) => a + (x.chars || 0), 0);
+    const doneChars = sorted.reduce((a, x) => {
+      const r = x.finished ? 1 : (x.segCount ? (x.pos || 0) / Math.max(1, x.segCount - 1) : 0);
+      return a + (x.chars || 0) * r;
+    }, 0);
+    const totalPct = totalChars ? Math.round((doneChars / totalChars) * 100) : 0;
+    const finishedCnt = sorted.filter((x) => x.finished).length;
+    // Tập ưu tiên khi bấm ▶ trên Bộ sách: tập đang mở, hoặc tập đang nghe dở gần nhất, hoặc tập đầu tiên chưa xong
+    const activeVol = sorted.find((x) => Reader.meta?.id === x.id)
+      || [...sorted].filter((x) => !x.finished && (x.pos || 0) > 0).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0]
+      || sorted.find((x) => !x.finished)
+      || sorted[0];
+    const activeNum = inferSeries(activeVol).vol;
+    const nums = sorted.map((x) => inferSeries(x).vol).filter((n) => n > 0);
+    const rangeTxt = nums.length >= 2 ? `Tập ${Math.min(...nums)} → Tập ${Math.max(...nums)}` : `${sorted.length} tài liệu`;
+
+    return `<div class="series-box ${isOpen ? 'open' : ''}" data-series-box="${esc(seriesName)}">
+      <div class="series-head" data-series-tog="${esc(seriesName)}">
+        <div class="series-stack">
+          <img alt="" src="${Cover.get(sorted[0])}">
+          <span class="series-cnt">${sorted.length} tập</span>
+        </div>
+        <div class="series-info">
+          <div class="series-title">📦 Bộ: ${fq ? highlightMatch(seriesName, this.query) : esc(seriesName)}</div>
+          <div class="series-sub">${esc(rangeTxt)} · Tổng ~${fmtDur(totalChars / CHARS_PER_SEC)} · ${finishedCnt ? `Hoàn thành ${finishedCnt}/${sorted.length} tập` : (totalPct > 0 ? `Đã nghe ${totalPct}%` : 'Sắp xếp chuẩn thứ tự tập')}</div>
+          <div class="doc-bar"><i style="width:${totalPct}%"></i></div>
+        </div>
+        <div class="series-acts">
+          <button type="button" class="series-play" data-series-play="${esc(activeVol.id)}">▶ ${activeNum ? `Tập ${activeNum}` : 'Nghe'}</button>
+          <button type="button" class="series-tog" data-series-tog="${esc(seriesName)}">${isOpen ? '▴ Thu gọn' : `▾ Mở ${sorted.length} tập`}</button>
+        </div>
+      </div>
+      ${isOpen ? `<div class="series-vols">${sorted.map((v, idx) => {
+        const vn = inferSeries(v).vol || (idx + 1);
+        const pct = v.segCount ? Math.round((v.pos || 0) / Math.max(1, v.segCount - 1) * 100) : 0;
+        const st = v.finished ? '✔ Đã xong' : pct > 0 ? `Đang nghe ${pct}%` : 'Chưa nghe';
+        const now = Reader.meta?.id === v.id;
+        return `<div class="vol-row ${now ? 'now' : ''}" data-id="${esc(v.id)}">
+          <span class="vol-num">Tập ${String(vn).padStart(2, '0')}</span>
+          <div class="vol-body">
+            <div class="vol-title">${fq ? highlightMatch(v.title, this.query) : esc(v.title)}</div>
+            <div class="vol-sub">${v.sub ? esc(v.sub) + ' · ' : ''}~${fmtDur((v.chars || 0) / CHARS_PER_SEC)} · ${st}</div>
+            ${pct > 0 || v.finished ? `<div class="doc-bar" style="margin-top:5px"><i style="width:${v.finished ? 100 : pct}%"></i></div>` : ''}
+          </div>
+          <button class="icon-btn doc-more" data-doc-menu="${esc(v.id)}" aria-label="Tuỳ chọn tập"><svg><use href="#i-more"/></svg></button>
+        </div>`;
+      }).join('')}</div>` : ''}
+    </div>`;
+  },
+  renderCabinetBlocks(docs, fq, showCabHeaders) {
+    // Đếm số tập mỗi Bộ sách trong toàn bộ danh sách đang lọc
+    const bySeries = new Map();
+    for (const d of docs) {
+      const s = inferSeries(d).series;
+      if (s) { if (!bySeries.has(s)) bySeries.set(s, []); bySeries.get(s).push(d); }
+    }
+    const cabs = showCabHeaders
+      ? Object.keys(CATS).map((ck) => [ck, docs.filter((d) => guessCat(d) === ck)]).filter(([, arr]) => arr.length > 0)
+      : [['_flat', docs]];
+
+    return cabs.map(([ck, arr]) => {
+      const seenSeries = new Set();
+      const inner = [];
+      for (const d of arr) {
+        const s = inferSeries(d).series;
+        const sGroup = s ? bySeries.get(s) : null;
+        if (s && sGroup && (sGroup.length >= 2 || d.series_manual)) {
+          if (seenSeries.has(s)) continue;
+          seenSeries.add(s);
+          // Chỉ lấy các tập thuộc tủ hiện tại (hoặc tất cả nếu không chia tủ)
+          const subVols = showCabHeaders ? sGroup.filter((x) => guessCat(x) === ck) : sGroup;
+          if (subVols.length >= 2) { inner.push(this.seriesBoxHTML(s, subVols, fq)); continue; }
+        }
+        inner.push(this.docCardHTML(d, fq));
+      }
+      if (!showCabHeaders) return inner.join('');
+      const cat = CATS[ck] || CATS.article;
+      const cabSec = arr.reduce((a, x) => a + (x.chars || 0) / CHARS_PER_SEC, 0);
+      return `<section class="cab-sec">
+        <div class="cab-head">
+          <div class="cab-title">${cat.icon} ${esc(cat.label)}</div>
+          <div class="cab-meta">${arr.length} tài liệu · ~${fmtDur(cabSec)}</div>
+        </div>
+        ${inner.join('')}
+      </section>`;
+    }).join('');
+  },
+  renderGrid(docs, fq) {
+    return `<div class="doc-grid">${docs.map((d) => {
+      const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
+      const playing = Reader.meta?.id === d.id;
+      return `<div class="grid-card ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
+        <div class="grid-cover-wrap">
+          <img alt="" src="${Cover.get(d)}">
+          <button type="button" class="grid-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>
+        </div>
+        <div class="grid-title">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
+        <div class="grid-meta">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)}${pct > 0 && !d.finished ? ` · ${pct}%` : (d.finished ? ' · ✔ Xong' : '')}</div>
+        <div class="doc-bar" style="margin-top:2px"><i style="width:${d.finished ? 100 : pct}%"></i></div>
+      </div>`;
+    }).join('')}</div>`;
+  },
+  renderTable(docs, fq) {
+    return `<div class="cat-table">${docs.map((d) => {
+      const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
+      const playing = Reader.meta?.id === d.id;
+      const cat = CATS[guessCat(d)] || CATS.article;
+      const { vol } = inferSeries(d);
+      const tag = d.code || (vol > 0 ? `Tập ${String(vol).padStart(2, '0')}` : `${cat.icon} ${(d.ext || 'VB').toUpperCase()}`);
+      return `<div class="cat-row ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
+        <span class="cat-tag" title="${esc(tag)}">${esc(tag)}</span>
+        <div class="cat-main">
+          <div class="cat-t">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
+          <div class="cat-s">${esc(d.sub || cat.label)}</div>
+        </div>
+        <div class="cat-dur">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)}<br><b>${d.finished ? '100%' : pct + '%'}</b></div>
+        <button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>
+      </div>`;
+    }).join('')}</div>`;
   },
   async render() {
     if (!DB.db) return;
@@ -340,123 +634,215 @@ const Library = {
     $('#lib-empty').hidden = hasAny;
     $('#lib-shelves').hidden = !hasAny;
     $('#lib-toolbar').hidden = !hasAny;
-    const totalSec = allDocs.reduce((a, d) => a + (d.chars || 0) / CHARS_PER_SEC, 0);
-    $('#lib-count').textContent = hasAny ? `${allDocs.length} tài liệu · ~${fmtDur(totalSec)}` : '';
-    if (!hasAny) { $('#doc-list').innerHTML = ''; return; }
+    const orgBtn = $('#btn-organize');
+    if (orgBtn) orgBtn.hidden = !hasAny;
 
-    // kệ phân loại
+    const seriesCounts = new Map();
+    for (const d of allDocs) {
+      const s = inferSeries(d).series;
+      if (s) seriesCounts.set(s, (seriesCounts.get(s) || 0) + 1);
+    }
+    const multiSeriesCnt = [...seriesCounts.values()].filter((n) => n >= 2).length;
+    const totalSec = allDocs.reduce((a, d) => a + (d.chars || 0) / CHARS_PER_SEC, 0);
+    $('#lib-count').textContent = hasAny
+      ? `${allDocs.length} đầu tài liệu${multiSeriesCnt ? ` · ${multiSeriesCnt} bộ sách` : ''} · ~${fmtDur(totalSec)}`
+      : '';
+    if (!hasAny) { $('#doc-list').innerHTML = ''; if ($('#lib-spotlight')) $('#lib-spotlight').hidden = true; return; }
+
+    // Hệ thống Kệ & Tủ chuyên ngành khoa học
     const shelfDefs = [
-      ['all', 'Tất cả'],
-      ['reading', '▶ Đang nghe'],
-      ['fav', '⭐ Yêu thích'],
-      ['book', '📚 Sách'],
-      ['study', '🎓 Ôn thi'],
+      ['all', '🗂️ Toàn bộ kho'],
+      ['series', '📦 Bộ sách · Hồ sơ'],
+      ['reading', '▶ Đang nghiên cứu'],
+      ['fav', '⭐ Trọng tâm'],
+      ['theory', '🏛️ Lý luận · Tư tưởng'],
       ['law', '⚖️ Nghị quyết · Luật'],
+      ['study', '🎓 Học tập · Ôn thi'],
+      ['book', '📚 Sách · Chuyên khảo'],
       ['article', '📄 Bài viết'],
-      ['dl', '✔ Đã tải'],
+      ['dl', '✔ Ngoại tuyến'],
     ];
     let curShelf = S.libShelf || 'all';
-    if (curShelf !== 'all' && !allDocs.some((d) => this.matchShelf(d, curShelf))) {
+    if (curShelf !== 'all' && !allDocs.some((d) => this.matchShelf(d, curShelf, seriesCounts))) {
       curShelf = 'all'; S.libShelf = 'all'; saveSettings();
     }
     $('#lib-shelves').innerHTML = shelfDefs
-      .map(([k, label]) => [k, label, allDocs.filter((d) => this.matchShelf(d, k)).length])
+      .map(([k, label]) => [k, label, allDocs.filter((d) => this.matchShelf(d, k, seriesCounts)).length])
       .filter(([k, , cnt]) => k === 'all' || cnt > 0 || k === curShelf)
       .map(([k, label, cnt]) => `<button class="shelf-chip ${k === curShelf ? 'on' : ''}" data-shelf="${k}">${label}<span class="cnt">${cnt}</span></button>`)
       .join('');
 
+    const sortBy = S.libSort || 'scientific';
     const sortSel = $('#lib-sort');
-    if (sortSel && sortSel.value !== (S.libSort || 'recent')) sortSel.value = S.libSort || 'recent';
+    if (sortSel && sortSel.value !== sortBy) sortSel.value = sortBy;
+
+    const lview = S.libView || 'grouped';
+    document.querySelectorAll('#lib-views [data-lview]').forEach((b) => b.classList.toggle('on', b.dataset.lview === lview));
 
     const fq = foldVi(this.query).trim();
-    let docs = allDocs.filter((d) => this.matchShelf(d, curShelf) && (!fq || foldVi(d.title).includes(fq)));
-    const sortBy = S.libSort || 'recent';
-    docs.sort((a, b) => {
-      if (!!b.fav !== !!a.fav && curShelf === 'all' && !fq) return b.fav ? 1 : -1;
-      if (sortBy === 'added') return (b.added || 0) - (a.added || 0);
-      if (sortBy === 'title') return String(a.title || '').localeCompare(String(b.title || ''), 'vi');
-      if (sortBy === 'len') return (b.chars || 0) - (a.chars || 0);
-      return (b.opened || b.added || 0) - (a.opened || a.added || 0);
-    });
+    this.renderSpotlight(allDocs, fq, curShelf);
+
+    let docs = allDocs.filter((d) => this.matchShelf(d, curShelf, seriesCounts) && this.matchQuery(d, fq));
+    this.sortDocs(docs, sortBy, curShelf, fq);
 
     const list = $('#doc-list');
     if (!docs.length) {
       list.innerHTML = `<div class="empty"><p>Không tìm thấy tài liệu phù hợp${fq ? ` với "${esc(this.query)}"` : ''}.</p></div>`;
       return;
     }
-    list.innerHTML = docs.map((d) => {
-      const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
-      const status = d.finished ? 'Đã nghe xong' : pct > 0 ? `Đã nghe ${pct}%` : 'Chưa nghe';
-      const playing = Reader.meta?.id === d.id;
-      const cat = CATS[guessCat(d)] || CATS.article;
-      const bmCnt = Array.isArray(d.bookmarks) ? d.bookmarks.length : 0;
-      return `<div class="doc-card ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
-        <img class="doc-cover" alt="" src="${Cover.get(d)}">
-        <div class="doc-info">
-          <div class="doc-title">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
-          <div class="doc-meta">~${fmtDur(d.chars / CHARS_PER_SEC)} · ${status} · ${fmtDate(d.opened || d.added)}</div>
-          <div class="doc-badges">
-            ${d.fav ? '<span class="badge fav">⭐ Yêu thích</span>' : ''}
-            <span class="badge">${cat.icon} ${esc(cat.short)}</span>
-            ${bmCnt ? `<span class="badge bm">🔖 ${bmCnt} đánh dấu</span>` : ''}
-          </div>
-          <div class="doc-dl" data-dl="${esc(d.id)}">${Offline.label(d)}</div>
-          <div class="doc-bar"><i style="width:${d.finished ? 100 : pct}%"></i></div>
-        </div>
-        <button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn tài liệu"><svg><use href="#i-more"/></svg></button>
-      </div>`;
-    }).join('');
+    if (lview === 'grid') {
+      list.innerHTML = this.renderGrid(docs, fq);
+    } else if (lview === 'table') {
+      list.innerHTML = this.renderTable(docs, fq);
+    } else {
+      const showCabHeaders = curShelf === 'all' && sortBy === 'scientific' && !fq;
+      list.innerHTML = this.renderCabinetBlocks(docs, fq, showCabHeaders);
+    }
   },
   async updateMeta(id, patch) {
     const d = (Reader.meta?.id === id ? Reader.meta : await DB.get('docs', id));
     if (!d) return null;
     Object.assign(d, patch, { updated: Date.now() });
+    Cover.invalidate(id);
     await DB.put('docs', d);
     if (Reader.meta?.id === id) {
       Reader.meta = d;
       $('#rd-title').textContent = d.title;
       $('#np-title').textContent = d.title;
+      $('#np-cover').src = Cover.get(d);
       MiniPlayer.update();
     }
     Sync.push(d, true);
     await this.render();
     return d;
   },
+  async openSeriesEditor(id) {
+    const d = await DB.get('docs', id);
+    if (!d) return;
+    const allDocs = await DB.all('docs');
+    const existing = [...new Set(allDocs.map((x) => inferSeries(x).series).filter(Boolean))].sort(VI_COLLATOR.compare);
+    const cur = inferSeries(d);
+    const body = Sheet.open('📁 Xếp vào Bộ sách / Hồ sơ chuyên đề', `
+      <p class="note" style="margin-top:0">Gom nhiều tập sách hoặc các văn bản cùng một chuyên đề vào chung một Bộ để kho sách luôn ngăn nắp, thứ tự chuẩn xác.</p>
+      ${existing.length ? `<div class="field"><label>Chọn nhanh Bộ sách / Hồ sơ đang có</label>
+        <div class="shelves" style="flex-wrap:wrap">${existing.map((s) =>
+          `<button type="button" class="shelf-chip ${s === cur.series ? 'on' : ''}" data-pick-ser="${esc(s)}">📦 ${esc(s)}</button>`).join('')}</div></div>` : ''}
+      <div class="field"><label>Tên Bộ sách / Hồ sơ chuyên đề</label>
+        <input type="text" id="ser-name" value="${esc(cur.series)}" placeholder="Ví dụ: Hồ Chí Minh Toàn tập, Hồ sơ Luật Đấu thầu..."></div>
+      <div class="field"><label>Số thứ tự Tập / Phần trong bộ (để 0 nếu không đánh số tập)</label>
+        <input type="number" id="ser-vol" min="0" max="999" value="${cur.vol || 0}"></div>
+      <div class="field"><label>Phụ đề / Ghi chú biên mục (hiển thị dưới tên sách)</label>
+        <input type="text" id="ser-sub" value="${esc(d.sub || '')}" placeholder="Ví dụ: Giai đoạn 1955–1957, Nghị quyết Bộ Chính trị..."></div>
+      <div class="row-btns" style="margin-top:12px">
+        <button class="btn primary" id="ser-save">Lưu biên mục</button>
+        ${cur.series ? '<button class="btn ghost" id="ser-clear">Tách khỏi bộ</button>' : ''}
+      </div>`);
+    body.addEventListener('click', (e) => {
+      const p = e.target.closest('[data-pick-ser]');
+      if (!p) return;
+      body.querySelector('#ser-name').value = p.dataset.pickSer;
+      body.querySelectorAll('[data-pick-ser]').forEach((x) => x.classList.toggle('sel', x === p));
+    });
+    body.querySelector('#ser-save').onclick = async () => {
+      const series = body.querySelector('#ser-name').value.trim().slice(0, 120);
+      const vol = clamp(parseInt(body.querySelector('#ser-vol').value || '0', 10) || 0, 0, 999);
+      const sub = body.querySelector('#ser-sub').value.trim().slice(0, 180);
+      Sheet.close();
+      if (series) this.openSeries.add(series);
+      await this.updateMeta(id, { series, series_manual: true, vol, sub });
+      toast(series ? `📦 Đã xếp vào bộ "${series}"${vol ? ` (Tập ${vol})` : ''}` : 'Đã cập nhật thông tin biên mục');
+    };
+    const clr = body.querySelector('#ser-clear');
+    if (clr) clr.onclick = async () => {
+      Sheet.close();
+      await this.updateMeta(id, { series: '', series_manual: true, vol: 0 });
+      toast('Đã tách tài liệu ra đứng độc lập');
+    };
+  },
+  async organizeSheet() {
+    const body = Sheet.open('✨ Chuẩn hóa & Biên mục Kho sách khoa học', `
+      <p class="note">Đang phân tích cấu trúc kho sách, kiểm tra bảng mã tiếng Việt cũ (TCVN3/VNI), nhận diện Bộ sách nhiều tập và rà soát bản trùng...</p>`);
+    try {
+      const res = await API.json('/api/library/organize', { json: { deduplicate: false } });
+      await Sync.pull();
+      Cover.cache.clear();
+      await this.render();
+
+      const allDocs = await DB.all('docs');
+      const cabSummary = Object.entries(CATS).map(([k, c]) => {
+        const cnt = allDocs.filter((d) => guessCat(d) === k).length;
+        return cnt ? `<div class="sum-chip">${c.icon} <b>${esc(c.label)}</b>: ${cnt} tài liệu</div>` : '';
+      }).filter(Boolean).join('');
+
+      body.innerHTML = `
+        <div class="stat-grid">
+          <div class="stat-box"><b>${res.total}</b><span>Đầu tài liệu</span></div>
+          <div class="stat-box"><b>${res.repaired_encoding}</b><span>Sửa font cũ</span></div>
+          <div class="stat-box"><b>${res.recataloged}</b><span>Chuẩn biên mục</span></div>
+        </div>
+        <p class="note">✅ Đã tự động phân chia vào <b>5 Tủ chuyên ngành</b>, gom các <b>Bộ sách nhiều tập</b> theo đúng thứ tự Tập 1 → N, rút trích số hiệu văn bản pháp quy và khôi phục tiếng Việt chuẩn Unicode.</p>
+        <div class="sum-sec"><h4>🗂️ Cấu trúc Kho sách hiện tại</h4>${cabSummary}</div>
+        ${res.duplicates_found > 0 ? `<div class="sum-sec">
+          <h4>🧹 Phát hiện ${res.duplicates_found} bản tải lên bị trùng lặp</h4>
+          <p class="note">Hệ thống phát hiện có tài liệu được tải lên nhiều lần trùng tên và nội dung. Bấm nút bên dưới để gộp gọn lại (tự động giữ bản có tiến độ nghe & đánh dấu cao nhất).</p>
+          <button class="btn primary block" id="org-dedup">🧹 Gộp ${res.duplicates_found} bản trùng để kho sách gọn sạch</button>
+        </div>` : '<p class="note" style="margin-top:12px">✨ Kho sách không có bản trùng lặp nào.</p>'}`;
+
+      const ddBtn = body.querySelector('#org-dedup');
+      if (ddBtn) ddBtn.onclick = async () => {
+        ddBtn.disabled = true; ddBtn.textContent = 'Đang gộp bản trùng...';
+        try {
+          const r2 = await API.json('/api/library/organize', { json: { deduplicate: true } });
+          await Sync.pull();
+          await this.render();
+          Sheet.close();
+          toast(`✨ Đã gộp ${r2.duplicates_merged} bản trùng — kho sách còn ${r2.total} đầu tài liệu chuẩn`);
+        } catch (ex) { toast(ex.message); ddBtn.disabled = false; }
+      };
+    } catch (ex) {
+      body.innerHTML = `<p class="err">Không chuẩn hóa được kho sách: ${esc(ex.message)}</p>`;
+    }
+  },
   async openMenu(id) {
     const d = await DB.get('docs', id);
     if (!d) return;
     const cat = guessCat(d);
+    const { series, vol } = inferSeries(d);
     const bmCnt = Array.isArray(d.bookmarks) ? d.bookmarks.length : 0;
     const isDl = Offline.job?.id === id && !Offline.job?.cancelled;
     const body = Sheet.open(d.title, `
-      <div class="field"><label>Kệ phân loại trong thư viện</label>
-        <div class="seg-ctl">${Object.entries(CATS).map(([k, c]) =>
-          `<button data-cat="${k}" class="${k === cat ? 'sel' : ''}">${c.icon} ${c.short}</button>`).join('')}</div></div>
-      <button class="menu-item" id="dm-fav"><svg><use href="#i-star"/></svg>${d.fav ? 'Bỏ ghim khỏi Yêu thích' : '⭐ Ghim lên Yêu thích'}</button>
+      <div class="field"><label>Tủ chuyên ngành trong kho sách</label>
+        <div class="shelves" style="flex-wrap:wrap;padding-bottom:2px">${Object.entries(CATS).map(([k, c]) =>
+          `<button type="button" class="shelf-chip ${k === cat ? 'on' : ''}" data-cat="${k}">${c.icon} ${c.short}</button>`).join('')}</div></div>
+      <button class="menu-item" id="dm-series"><svg><use href="#i-list"/></svg>📁 ${series ? `Bộ sách: ${esc(series)}${vol ? ` (Tập ${vol})` : ''} · Đổi` : 'Xếp vào Bộ sách / Hồ sơ chuyên đề'}</button>
+      <button class="menu-item" id="dm-fav"><svg><use href="#i-star"/></svg>${d.fav ? 'Bỏ ghim khỏi Trọng tâm' : '⭐ Ghim vào kệ Trọng tâm'}</button>
+      <button class="menu-item" id="dm-share"><svg><use href="#i-share"/></svg>Chia sẻ link chỉ-nghe (gửi Zalo / đồng nghiệp)</button>
+      <button class="menu-item" id="dm-cmp"><svg><use href="#i-law"/></svg>So sánh điểm mới với văn bản khác</button>
       <button class="menu-item" id="dm-rename"><svg><use href="#i-paste"/></svg>Đổi tên tài liệu</button>
       ${bmCnt ? `<button class="menu-item" id="dm-bms"><svg><use href="#i-bookmark"/></svg>Xem ${bmCnt} đoạn đã đánh dấu</button>` : ''}
-      <button class="menu-item" id="dm-dl"><svg><use href="#i- headphones"/></svg>${isDl ? '⏸ Dừng tải về máy' : (d.dl ? '⬇ Tải tiếp / cập nhật bản ngoại tuyến' : '⬇ Tải về máy (nghe không cần mạng)')}</button>
-      <button class="menu-item" id="dm-fin"><svg><use href="#i-repeat"/></svg>${d.finished ? 'Đặt lại trạng thái Đang nghe' : 'Đánh dấu Đã nghe xong'}</button>
-      <button class="menu-item" id="dm-del" style="color:var(--danger)"><svg><use href="#i-trash"/></svg>Xoá khỏi thư viện</button>`);
-    body.querySelector('#dm-dl svg use')?.setAttribute('href', '#i-headphones');
+      <button class="menu-item" id="dm-dl"><svg><use href="#i-headphones"/></svg>${isDl ? '⏸ Dừng tải về máy' : (d.dl ? '⬇ Tải tiếp / cập nhật bản ngoại tuyến' : '⬇ Tải về máy (nghe không cần mạng)')}</button>
+      <button class="menu-item" id="dm-fin"><svg><use href="#i-repeat"/></svg>${d.finished ? 'Đặt lại trạng thái Đang nghiên cứu' : 'Đánh dấu Đã hoàn thành'}</button>
+      <button class="menu-item" id="dm-del" style="color:var(--danger)"><svg><use href="#i-trash"/></svg>Xoá khỏi kho sách</button>`);
     body.addEventListener('click', async (e) => {
       const cb = e.target.closest('[data-cat]');
       if (cb) {
-        await this.updateMeta(id, { cat: cb.dataset.cat });
-        body.querySelectorAll('[data-cat]').forEach((x) => x.classList.toggle('sel', x === cb));
-        toast(`Đã chuyển vào kệ "${CATS[cb.dataset.cat].label}"`);
+        await this.updateMeta(id, { cat: cb.dataset.cat, cat_manual: true });
+        body.querySelectorAll('[data-cat]').forEach((x) => x.classList.toggle('on', x === cb));
+        toast(`Đã xếp vào "${CATS[cb.dataset.cat].label}"`);
       }
     });
+    body.querySelector('#dm-series').onclick = () => this.openSeriesEditor(id);
     body.querySelector('#dm-fav').onclick = async () => {
       Sheet.close();
       await this.updateMeta(id, { fav: !d.fav });
-      toast(!d.fav ? '⭐ Đã ghim vào Yêu thích' : 'Đã bỏ ghim Yêu thích');
+      toast(!d.fav ? '⭐ Đã ghim vào Trọng tâm' : 'Đã bỏ ghim Trọng tâm');
     };
+    body.querySelector('#dm-share').onclick = () => { Sheet.close(); ShareDoc.share(id, d.title); };
+    body.querySelector('#dm-cmp').onclick = () => DocCompare.open(id);
     body.querySelector('#dm-rename').onclick = async () => {
       const next = prompt('Tên mới của tài liệu:', d.title);
       if (next && next.trim() && next.trim() !== d.title) {
         Sheet.close();
-        Cover.cache.delete(id);
         await this.updateMeta(id, { title: next.trim().slice(0, 280) });
         toast('Đã đổi tên tài liệu');
       }
@@ -479,7 +865,7 @@ const Library = {
   },
   async remove(id) {
     const d = await DB.get('docs', id);
-    if (!d || !confirm(`Xoá "${d.title}" khỏi thư viện (trên mọi thiết bị)?`)) return;
+    if (!d || !confirm(`Xoá "${d.title}" khỏi kho sách (trên mọi thiết bị)?`)) return;
     if (Offline.job?.id === id) Offline.cancel();
     if (Reader.meta?.id === id) { P.pause(); P.reset(); Reader.meta = null; MiniPlayer.update(); }
     await DB.del('docs', id); await DB.del('contents', id); await DB.delPrefix('audio', id + '|');
@@ -494,26 +880,105 @@ const Library = {
   },
 };
 
+$('#btn-organize').onclick = () => Library.organizeSheet();
+$('#lib-views').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-lview]'); if (!b) return;
+  S.libView = b.dataset.lview; saveSettings(); Library.render();
+});
+$('#lib-spotlight').addEventListener('click', async (e) => {
+  const pl = e.target.closest('[data-spot-play]');
+  if (pl) {
+    e.stopPropagation();
+    P.unlock();
+    const id = pl.dataset.spotPlay;
+    if (Reader.meta?.id === id) Reader.show(); else await Reader.open(id);
+    P.play();
+    return;
+  }
+  const card = e.target.closest('[data-spot-open]');
+  if (!card) return;
+  const id = card.dataset.spotOpen;
+  if (Reader.meta?.id === id) Reader.show(); else Reader.open(id);
+});
+
 $('#lib-shelves').addEventListener('click', (e) => {
   const b = e.target.closest('[data-shelf]'); if (!b) return;
   S.libShelf = b.dataset.shelf; saveSettings(); Library.render();
 });
+let _deepTimer = null;
+async function runDeepLibrarySearch(q) {
+  const box = $('#lib-deep');
+  if (!box) return;
+  const clean = (q || '').trim();
+  if (clean.length < 2) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = `<p class="note" style="margin:2px 4px">🔎 Đang quét từ khoá "<b>${esc(clean)}</b>" bên trong toàn bộ thư viện...</p>`;
+  try {
+    const r = await API.json('/api/library/search', { json: { q: clean } });
+    if ($('#lib-q').value.trim() !== clean) return;
+    const res = r.results || [];
+    if (!res.length) { box.hidden = true; box.innerHTML = ''; return; }
+    const totalMatches = res.reduce((a, x) => a + x.total_hits, 0);
+    box.innerHTML = `<div class="vgroup">🔎 Tìm thấy ${totalMatches} đoạn bên trong ${res.length} tài liệu (bấm để nghe ngay)</div>`
+      + res.map((doc) => {
+        const cat = CATS[doc.cat] || CATS.article;
+        return `<div class="deep-doc">
+          <div style="font-weight:700;font-size:14.5px">${cat.icon} ${esc(doc.title)} <span class="muted" style="font-weight:500">(${doc.total_hits} đoạn)</span></div>
+          ${doc.matches.slice(0, 4).map((m) => `<button class="deep-hit" data-deep-doc="${esc(doc.doc_id)}" data-deep-seg="${m.seg}">
+            <span class="muted" style="font-size:11.5px;font-weight:600">${esc(m.chapter)}</span><br>
+            ${highlightMatch(m.text, clean)}
+          </button>`).join('')}
+        </div>`;
+      }).join('');
+  } catch (_) { box.hidden = true; }
+}
+
+$('#lib-deep').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-deep-doc]'); if (!b) return;
+  const docId = b.dataset.deepDoc, seg = +b.dataset.deepSeg;
+  P.unlock();
+  await Reader.open(docId);
+  P.jump(seg, true);
+  P.play();
+});
+
 $('#lib-q').addEventListener('input', (e) => {
   Library.query = e.target.value;
   $('#lib-q-clear').hidden = !Library.query;
   Library.render();
+  clearTimeout(_deepTimer);
+  _deepTimer = setTimeout(() => runDeepLibrarySearch(Library.query), 420);
 });
 $('#lib-q-clear').onclick = () => {
-  $('#lib-q').value = ''; Library.query = ''; $('#lib-q-clear').hidden = true; Library.render();
+  clearTimeout(_deepTimer);
+  $('#lib-q').value = ''; Library.query = ''; $('#lib-q-clear').hidden = true;
+  $('#lib-deep').hidden = true; $('#lib-deep').innerHTML = '';
+  Library.render();
 };
 $('#lib-sort').onchange = (e) => {
   S.libSort = e.target.value; saveSettings(); Library.render();
 };
 
-$('#doc-list').addEventListener('click', (e) => {
+$('#doc-list').addEventListener('click', async (e) => {
   const menu = e.target.closest('[data-doc-menu]');
   if (menu) { e.stopPropagation(); Library.openMenu(menu.dataset.docMenu); return; }
-  const card = e.target.closest('.doc-card');
+  const sPlay = e.target.closest('[data-series-play]');
+  if (sPlay) {
+    e.stopPropagation();
+    P.unlock();
+    const id = sPlay.dataset.seriesPlay;
+    if (Reader.meta?.id === id) Reader.show(); else await Reader.open(id);
+    P.play();
+    return;
+  }
+  const sTog = e.target.closest('[data-series-tog]');
+  if (sTog) {
+    const name = sTog.dataset.seriesTog;
+    if (Library.openSeries.has(name)) Library.openSeries.delete(name); else Library.openSeries.add(name);
+    Library.render();
+    return;
+  }
+  const card = e.target.closest('[data-id]');
   if (!card) return;
   if (Reader.meta?.id === card.dataset.id) Reader.show(); else Reader.open(card.dataset.id);
 });
@@ -562,11 +1027,15 @@ function uploadFile(file) {
   });
 }
 async function handleFiles(files) {
+  P.unlock();
   const arr = [...files];
   const ids = [];
   for (const f of arr) ids.push(await uploadFile(f));
   const ok = ids.filter(Boolean);
-  if (arr.length === 1 && ok.length === 1) Reader.open(ok[0]);
+  if (arr.length === 1 && ok.length === 1) {
+    await Reader.open(ok[0]);
+    P.play(); // tải lên 1 tài liệu -> mở và đọc ngay lập tức!
+  }
 }
 $('#file-input').onchange = (e) => { const f = e.target.files; if (f && f.length) handleFiles(f); e.target.value = ''; };
 const dz = $('#drop-zone');
@@ -943,13 +1412,15 @@ const P = {
     this.setBmOnly(false);
     const bp = $('#btn-backpos'); if (bp) bp.hidden = true;
   },
-  setBmOnly(on, loop = false) {
+  setBmOnly(on, loop = false, color = 'all') {
     this.bmOnly = !!on;
     this.bmLoop = !!loop;
+    this.bmColor = color || 'all';
     const btn = $('#btn-exit-bm');
     if (btn) {
       btn.hidden = !this.bmOnly;
-      btn.textContent = `🔖 Đang nghe riêng ${Bookmarks.list().length} đoạn đánh dấu${this.bmLoop ? ' (lặp)' : ''} · Thoát ✕`;
+      const cnt = Bookmarks.filtered(this.bmColor).length;
+      btn.textContent = `🔖 Đang nghe riêng ${cnt} đoạn đánh dấu${this.bmLoop ? ' (lặp)' : ''} · Thoát ✕`;
     }
   },
   headingVoice() {
@@ -982,7 +1453,7 @@ const P = {
   },
   isPlayable(j) {
     if (j < 0 || j >= this.segs.length) return false;
-    if (this.bmOnly) return Bookmarks.has(j);
+    if (this.bmOnly) return Bookmarks.has(j, this.bmColor);
     return S.readFootnotes || !this.isFootnote(j);
   },
   nextPlayable(from) {
@@ -1038,7 +1509,10 @@ const P = {
         try {
           const msDown = Date.now() - (this.msDownAt || 0) < 5 * 60000;
           const fallback = !S.preferMS || msDown || a >= 1;
-          const res = await API.req('/api/tts', { json: { text: this.segs[i].t, voice, tone, fallback } });
+          const ttsUrl = Reader.shareSig
+            ? `/api/share/${encodeURIComponent(docId)}/tts?s=${encodeURIComponent(Reader.shareSig)}`
+            : '/api/tts';
+          const res = await API.req(ttsUrl, { json: { text: this.segs[i].t, voice, tone, fallback }, noAuthRedirect: !!Reader.shareSig });
           const engine = res.headers.get('X-Engine');
           const nonMs = engine === 'google' || (!voice.startsWith('vn:') && (engine === 'vieneu' || engine === 'vieneu-turbo'));
           if (nonMs) this.msDownAt = Date.now();
@@ -1608,6 +2082,7 @@ const UI = {
       if ((P.follow || forceScroll) && !document.hidden && !$('#view-reader').hidden) this.scrollTo(el);
     }
     const np = $('#np-text'); if (np && P.segs[i]) np.textContent = P.segs[i].t;
+    DriveMode.sync();
     Bookmarks.refreshBtn();
     this.progress();
   },
@@ -1769,16 +2244,26 @@ const Reader = {
       return content;
     } catch (e) { toast(navigator.onLine ? e.message : 'Cần có mạng để mở tài liệu này lần đầu'); return null; }
   },
-  async open(id) {
-    let [meta, content] = await Promise.all([DB.get('docs', id), DB.get('contents', id)]);
-    if (meta && !content) { toast('Đang tải nội dung từ máy chủ...', 1500); content = await this.fetchContent(id); }
+  async open(id, sharedPayload = null) {
+    let meta, content;
+    if (sharedPayload) {
+      this.shareSig = sharedPayload.sig;
+      meta = Object.assign({ pos: 0, bookmarks: [] }, sharedPayload.meta);
+      content = { id: meta.id, paragraphs: sharedPayload.content.paragraphs, chapters: sharedPayload.content.chapters || [] };
+    } else {
+      this.shareSig = null;
+      [meta, content] = await Promise.all([DB.get('docs', id), DB.get('contents', id)]);
+      if (meta && !content) { toast('Đang tải nội dung từ máy chủ...', 1500); content = await this.fetchContent(id); }
+    }
     if (!meta || !content) { if (!meta) toast('Không tìm thấy tài liệu'); return Library.show(); }
     P.reset();
     this.meta = meta;
-    meta.opened = Date.now();
-    meta.updated = Date.now();
-    DB.put('docs', meta);
-    Sync.push(meta);
+    if (!this.shareSig) {
+      meta.opened = Date.now();
+      meta.updated = Date.now();
+      DB.put('docs', meta);
+      Sync.push(meta);
+    }
 
     // dựng danh sách đoạn đọc
     const segs = [], cum = [], paraStart = [];
@@ -1833,14 +2318,14 @@ const Reader = {
     $('#rd-content').innerHTML = html;
     $('#rd-scroll').scrollTop = 0;
     $('#rd-title').textContent = meta.title;
-    $('#rd-toc').hidden = P.chapters.length === 0;
+    $('#rd-toc').hidden = P.chapters.length === 0 && !inferSeries(meta).series;
     $('#np-cover').src = Cover.get(meta);
     $('#np-title').textContent = meta.title;
     document.title = meta.title + ' — Nghe Tài Liệu';
 
     toggleNowPlaying(false);
     show('reader');
-    if (location.hash !== '#doc=' + id) history.pushState({ doc: id }, '', '#doc=' + id);
+    if (!this.shareSig && location.hash !== '#doc=' + id) history.pushState({ doc: id }, '', '#doc=' + id);
     UI.speedLabel(); UI.voiceLabel(); UI.sleepLabel(); UI.modeLabel(); UI.setPlaying(false);
     Bookmarks.applyMarks();
     P.cur = clamp(meta.pos || 0, 0, segs.length - 1);
@@ -1859,7 +2344,7 @@ const Reader = {
     requestAnimationFrame(() => { if (UI.activeEl) UI.scrollTo(UI.activeEl); });
   },
   savePos(now) {
-    if (!this.meta) return;
+    if (!this.meta || this.shareSig) return;
     const changed = this.meta.pos !== P.cur;
     this.meta.pos = P.cur;
     if (changed || now) this.meta.updated = Date.now();
@@ -2020,14 +2505,28 @@ const ReaderSearch = {
 };
 $('#rd-search').onclick = () => ReaderSearch.open();
 
+const BM_COLORS = {
+  yellow: { label: '🟨 Luận điểm', short: '🟨', name: 'Luận điểm trọng tâm' },
+  blue: { label: '🟦 Số liệu · Mốc', short: '🟦', name: 'Số liệu & Mốc thời gian' },
+  green: { label: '🟩 Quy định mới', short: '🟩', name: 'Quy định / Chính sách mới' },
+  red: { label: '🟥 Cần lưu ý', short: '🟥', name: 'Trọng tâm cần nhớ' },
+};
+
 const Bookmarks = {
   list() { return Array.isArray(Reader.meta?.bookmarks) ? Reader.meta.bookmarks : []; },
-  has(seg) { return this.list().some((b) => b.seg === seg); },
+  filtered(color = 'all') {
+    const all = this.list();
+    return (!color || color === 'all') ? all : all.filter((b) => (b.color || 'yellow') === color);
+  },
+  has(seg, color = 'all') {
+    return this.filtered(color).some((b) => b.seg === seg);
+  },
   applyMarks() {
-    document.querySelectorAll('.seg.bm').forEach((el) => el.classList.remove('bm'));
+    document.querySelectorAll('.seg.bm,.seg.bm-yellow,.seg.bm-blue,.seg.bm-green,.seg.bm-red')
+      .forEach((el) => el.classList.remove('bm', 'bm-yellow', 'bm-blue', 'bm-green', 'bm-red'));
     for (const b of this.list()) {
       const el = document.querySelector(`.seg[data-i="${b.seg}"]`);
-      if (el) el.classList.add('bm');
+      if (el) el.classList.add('bm', `bm-${b.color || 'yellow'}`);
     }
     this.refreshBtn();
   },
@@ -2040,7 +2539,7 @@ const Bookmarks = {
     badge.textContent = cnt > 99 ? '99+' : String(cnt);
   },
   async save(bms) {
-    if (!Reader.meta) return;
+    if (!Reader.meta || Reader.shareSig) return;
     bms.sort((a, b) => a.seg - b.seg);
     Reader.meta.bookmarks = bms;
     Reader.meta.updated = Date.now();
@@ -2048,8 +2547,9 @@ const Bookmarks = {
     Sync.push(Reader.meta, true);
     this.applyMarks();
   },
-  async quickToggle() {
+  async quickToggle(color = 'yellow') {
     if (!Reader.meta || !P.segs.length) return;
+    if (Reader.shareSig) return toast('Chế độ chia sẻ chỉ-nghe không lưu đánh dấu');
     const bms = [...this.list()];
     const idx = bms.findIndex((b) => b.seg === P.cur);
     if (idx >= 0) {
@@ -2057,7 +2557,7 @@ const Bookmarks = {
       await this.save(bms);
       toast('Đã bỏ đánh dấu đoạn này');
     } else {
-      bms.push({ seg: P.cur, note: '', t: (P.segs[P.cur]?.t || '').slice(0, 220), at: Date.now() });
+      bms.push({ seg: P.cur, color, note: '', t: (P.segs[P.cur]?.t || '').slice(0, 220), at: Date.now() });
       await this.save(bms);
       toast('🔖 Đã đánh dấu đoạn đang nghe');
     }
@@ -2065,63 +2565,91 @@ const Bookmarks = {
   open() {
     if (!Reader.meta || !P.segs.length) return;
     const curBm = this.list().find((b) => b.seg === P.cur);
+    let pickCol = curBm?.color || 'yellow';
+    let filterCol = 'all';
     const curText = (P.segs[P.cur]?.t || '').slice(0, 180);
     const k = CHARS_PER_SEC * S.speed;
     const renderItems = () => {
-      const bms = this.list();
-      if (!bms.length) return '<div class="empty"><p>Chưa có đoạn đánh dấu nào.<br>Bấm nút phía trên để lưu lại ý quan trọng cần nghe lại.</p></div>';
+      const bms = this.filtered(filterCol);
+      if (!bms.length) return '<div class="empty"><p>Chưa có đoạn đánh dấu nào trong nhóm này.</p></div>';
       return bms.map((b) => {
         const c = P.chapterAt(b.seg);
         const chap = c >= 0 ? P.chapters[c].title : 'Đầu tài liệu';
+        const ci = BM_COLORS[b.color || 'yellow'] || BM_COLORS.yellow;
         return `<div class="search-item" data-bm-go="${b.seg}" style="cursor:pointer">
-          <div class="s-meta"><span>${esc(chap.slice(0, 56))}</span>
+          <div class="s-meta"><span>${ci.short} ${esc(chap.slice(0, 52))}</span>
             <span>${fmtClock((P.cum[b.seg] || 0) / k)} · <button class="q-clear" data-bm-del="${b.seg}" title="Xoá đánh dấu" style="display:inline-grid">✕</button></span></div>
           ${b.note ? `<div class="bm-note">📌 ${esc(b.note)}</div>` : ''}
           <div>${esc(b.t || P.segs[b.seg]?.t || '')}</div>
         </div>`;
       }).join('');
     };
-    const body = Sheet.open('Đánh dấu & Ghi chú', `
+    const body = Sheet.open('Đánh dấu 4 màu & Ghi chú', `
       <div class="field" style="margin-top:4px">
         <label>Câu đang chọn (${fmtClock((P.cum[P.cur] || 0) / k)})</label>
-        <p class="note" style="margin:0 0 8px">"${esc(curText)}"</p>
+        <p class="note" style="margin:0 0 6px">"${esc(curText)}"</p>
+        <div class="color-picks">${Object.entries(BM_COLORS).map(([ck, cv]) =>
+          `<button type="button" class="color-pill ${ck === pickCol ? 'sel' : ''}" data-pick-col="${ck}">${cv.label}</button>`).join('')}</div>
         <input type="text" id="bm-note-in" placeholder="Ghi chú ngắn (ví dụ: Ý chính câu 3, Số liệu cần nhớ...)" value="${esc(curBm?.note || '')}" maxlength="200">
         <div class="row-btns" style="margin-top:8px">
-          <button class="btn primary" id="bm-save">${curBm ? '✓ Cập nhật ghi chú' : '🔖 Đánh dấu câu này'}</button>
+          <button class="btn primary" id="bm-save">${curBm ? '✓ Cập nhật đánh dấu' : '🔖 Đánh dấu câu này'}</button>
           ${curBm ? '<button class="btn ghost danger" id="bm-unmark">Bỏ đánh dấu</button>' : ''}
         </div>
       </div>
       <div class="vgroup">Danh sách đã đánh dấu (${this.list().length})</div>
-      ${this.list().length ? `<div class="row-btns" style="margin-bottom:8px">
-        <button class="btn primary" id="bm-play-all">▶ Nghe riêng ${this.list().length} đoạn này</button>
-        <button class="btn ghost" id="bm-loop-all">🔁 Lặp ôn tập</button>
-        <button class="btn ghost" id="bm-export">📄 Xuất sổ tay</button>
-      </div>` : ''}
+      ${this.list().length ? `
+        <div class="shelves" id="bm-filters" style="padding-bottom:8px">
+          <button class="shelf-chip on" data-fcol="all">Tất cả <span class="cnt">${this.list().length}</span></button>
+          ${Object.entries(BM_COLORS).map(([ck, cv]) => {
+            const n = this.filtered(ck).length;
+            return n ? `<button class="shelf-chip" data-fcol="${ck}">${cv.label} <span class="cnt">${n}</span></button>` : '';
+          }).join('')}
+        </div>
+        <div class="row-btns" style="margin-bottom:8px">
+          <button class="btn primary" id="bm-play-all">▶ Nghe nhóm này</button>
+          <button class="btn ghost" id="bm-loop-all">🔁 Lặp ôn</button>
+          <button class="btn ghost" id="bm-docx">📝 Word (.docx)</button>
+        </div>` : ''}
       <div id="bm-list" class="search-list">${renderItems()}</div>`);
+
+    body.addEventListener('click', (e) => {
+      const pc = e.target.closest('[data-pick-col]');
+      if (pc) {
+        pickCol = pc.dataset.pickCol;
+        body.querySelectorAll('[data-pick-col]').forEach((x) => x.classList.toggle('sel', x === pc));
+        return;
+      }
+      const fc = e.target.closest('[data-fcol]');
+      if (fc) {
+        filterCol = fc.dataset.fcol;
+        body.querySelectorAll('[data-fcol]').forEach((x) => x.classList.toggle('sel', x === fc));
+        body.querySelector('#bm-list').innerHTML = renderItems();
+      }
+    });
     const playAll = body.querySelector('#bm-play-all');
     if (playAll) playAll.onclick = () => {
-      const first = this.list()[0]?.seg;
-      if (first === undefined) return;
+      const first = this.filtered(filterCol)[0]?.seg;
+      if (first === undefined) return toast('Nhóm này chưa có đoạn đánh dấu nào');
       Sheet.close();
-      P.setBmOnly(true, false);
+      P.setBmOnly(true, false, filterCol);
       P.cur = first; P.loadedIdx = -1; P.clearCache();
       P.play();
     };
     const loopAll = body.querySelector('#bm-loop-all');
     if (loopAll) loopAll.onclick = () => {
-      const first = this.list()[0]?.seg;
-      if (first === undefined) return;
+      const first = this.filtered(filterCol)[0]?.seg;
+      if (first === undefined) return toast('Nhóm này chưa có đoạn đánh dấu nào');
       Sheet.close();
-      P.setBmOnly(true, true);
+      P.setBmOnly(true, true, filterCol);
       P.cur = first; P.loadedIdx = -1; P.clearCache();
       P.play();
     };
-    const expBtn = body.querySelector('#bm-export');
-    if (expBtn) expBtn.onclick = () => this.exportNotes();
+    const docxBtn = body.querySelector('#bm-docx');
+    if (docxBtn) docxBtn.onclick = () => this.exportDocx(filterCol);
     body.querySelector('#bm-save').onclick = async () => {
       const note = body.querySelector('#bm-note-in').value.trim();
       const bms = this.list().filter((b) => b.seg !== P.cur);
-      bms.push({ seg: P.cur, note, t: (P.segs[P.cur]?.t || '').slice(0, 220), at: Date.now() });
+      bms.push({ seg: P.cur, color: pickCol, note, t: (P.segs[P.cur]?.t || '').slice(0, 220), at: Date.now() });
       await this.save(bms);
       toast('🔖 Đã lưu đánh dấu');
       Sheet.close();
@@ -2150,32 +2678,38 @@ const Bookmarks = {
       }
     };
   },
-  exportNotes() {
+  async exportDocx(color = 'all', extraSummary = null) {
     if (!Reader.meta) return;
-    const bms = this.list();
-    if (!bms.length) return toast('Chưa có đoạn đánh dấu nào để xuất');
-    const k = CHARS_PER_SEC;
-    const rows = bms.map((b, idx) => {
+    const bms = this.filtered(color).map((b) => {
       const c = P.chapterAt(b.seg);
-      const chap = c >= 0 ? P.chapters[c].title : 'Đầu tài liệu';
-      return `<div style="margin:0 0 18px;padding:14px 16px;border-left:4px solid #4f46e5;background:#f8f9fc;border-radius:8px">
-        <div style="font-size:13px;color:#666;font-weight:600;margin-bottom:4px">#${idx + 1} · ${esc(chap)} · Mốc ${fmtClock((P.cum[b.seg] || 0) / k)}</div>
-        ${b.note ? `<div style="font-weight:700;color:#3730a3;margin-bottom:6px">📌 Ghi chú: ${esc(b.note)}</div>` : ''}
-        <div style="font-size:16px;line-height:1.6">"${esc(b.t || P.segs[b.seg]?.t || '')}"</div>
-      </div>`;
-    }).join('');
-    const docHtml = `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Sổ tay ghi chú - ${esc(Reader.meta.title)}</title></head>
-      <body style="max-width:740px;margin:28px auto;padding:0 18px;font-family:'Segoe UI',system-ui,sans-serif;color:#1c1f2e">
-      <h1 style="margin:0 0 6px;font-size:24px">${esc(Reader.meta.title)}</h1>
-      <p style="color:#666;margin:0 0 24px">Sổ tay ${bms.length} đoạn đánh dấu trọng tâm · Xuất ngày ${new Date().toLocaleDateString('vi-VN')}</p>
-      ${rows}</body></html>`;
-    const url = URL.createObjectURL(new Blob([docHtml], { type: 'text/html;charset=utf-8' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `So-tay-${Reader.meta.title.slice(0, 60).replace(/[\\/:*?"<>|]+/g, '-')}.html`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast('📄 Đã tải sổ tay ghi chú về máy');
+      return {
+        color: b.color || 'yellow',
+        chapter: c >= 0 ? P.chapters[c].title : 'Đầu tài liệu',
+        clock: fmtClock((P.cum[b.seg] || 0) / CHARS_PER_SEC),
+        note: b.note || '',
+        text: b.t || P.segs[b.seg]?.t || '',
+      };
+    });
+    if (!bms.length && !extraSummary) return toast('Chưa có nội dung để xuất Word');
+    toast('📝 Đang tạo file Word (.docx)...', 2500);
+    try {
+      const res = await API.req('/api/export-docx', {
+        json: {
+          title: Reader.meta.title,
+          points: extraSummary?.points || [],
+          metrics: extraSummary?.metrics || [],
+          bookmarks: bms,
+        },
+      });
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `De-cuong-${Reader.meta.title.slice(0, 60).replace(/[\\/:*?"<>|]+/g, '-')}.docx`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast('📝 Đã tải file Word (.docx) chuẩn đề cương!');
+    } catch (e) { toast(e.message); }
   },
 };
 $('#rd-bm').onclick = () => Bookmarks.open();
@@ -2406,21 +2940,80 @@ $('#btn-sleep').onclick = () => {
   };
 };
 
-$('#rd-toc').onclick = () => {
+$('#rd-toc').onclick = async () => {
   const c = P.chapterAt(P.cur);
   const last = P.segs.length - 1;
   const dur = (a, b) => ((P.cum[b] || 0) + (P.segs[b]?.t.length || 0) - (P.cum[a] || 0)) / CHARS_PER_SEC / S.speed;
   const top = P.chapters.length ? Math.min(...P.chapters.map((x) => x.l)) : 1;
-  const body = Sheet.open('Mục lục', P.chapters.map((ch, i) => {
-    // độ dài của mục = tới tiêu đề cùng cấp hoặc cao hơn tiếp theo
+
+  // Thanh chuyển Tập nhanh nếu tài liệu thuộc Bộ sách nhiều tập
+  let seriesHtml = '';
+  let siblings = [];
+  const curSer = Reader.meta && !Reader.shareSig ? inferSeries(Reader.meta).series : '';
+  if (curSer && DB.db) {
+    const allDocs = await DB.all('docs');
+    siblings = allDocs.filter((x) => inferSeries(x).series === curSer).sort((a, b) => {
+      const va = inferSeries(a).vol || 9999, vb = inferSeries(b).vol || 9999;
+      return va !== vb ? va - vb : VI_COLLATOR.compare(String(a.title || ''), String(b.title || ''));
+    });
+    if (siblings.length >= 2) {
+      const idx = siblings.findIndex((x) => x.id === Reader.meta.id);
+      const prevV = idx > 0 ? siblings[idx - 1] : null;
+      const nextV = idx >= 0 && idx < siblings.length - 1 ? siblings[idx + 1] : null;
+      seriesHtml = `<div class="series-nav-bar">
+        <div style="font-size:12.5px;font-weight:700;color:var(--primary)">📦 Bộ: ${esc(curSer)} (${siblings.length} tập)</div>
+        <select id="toc-vol-sel">
+          ${siblings.map((v, k) => {
+            const vn = inferSeries(v).vol || (k + 1);
+            return `<option value="${esc(v.id)}" ${v.id === Reader.meta.id ? 'selected' : ''}>Tập ${vn}: ${esc(v.title.slice(0, 65))}</option>`;
+          }).join('')}
+        </select>
+        <div class="row-btns">
+          <button type="button" class="btn ghost" id="toc-prev-vol" ${prevV ? '' : 'disabled'}>← ${prevV ? `Tập ${inferSeries(prevV).vol || idx}` : 'Đầu bộ'}</button>
+          <button type="button" class="btn primary" id="toc-next-vol" ${nextV ? '' : 'disabled'}>${nextV ? `Tập ${inferSeries(nextV).vol || (idx + 2)} →` : 'Cuối bộ'}</button>
+        </div>
+      </div>`;
+    }
+  }
+
+  const filterHtml = P.chapters.length >= 12 ? `<div class="search-box" style="margin-bottom:8px">
+    <svg><use href="#i-search"/></svg>
+    <input id="toc-q" type="text" placeholder="Lọc nhanh ${P.chapters.length} mục lục / tác phẩm / điều khoản..." autocomplete="off">
+  </div>` : '';
+
+  const renderChaps = (fq = '') => P.chapters.map((ch, i) => {
+    if (fq && !foldVi(ch.title).includes(fq)) return '';
     let end = last;
     for (let k = i + 1; k < P.chapters.length; k++) if (P.chapters[k].l <= ch.l) { end = P.chapters[k].seg - 1; break; }
     const lv = ch.l - top + 1;
     return `<button class="toc-item l${Math.min(6, lv)} ${i === c ? 'cur' : ''}" data-seg="${ch.seg}">
       <span class="toc-t">${esc(ch.title)}</span><span class="toc-d">${fmtClock(dur(ch.seg, end))}</span></button>`;
-  }).join(''));
-  body.onclick = (e) => { const b = e.target.closest('[data-seg]'); if (!b) return; Sheet.close(); P.jump(+b.dataset.seg); };
-  const curEl = body.querySelector('.cur'); if (curEl) curEl.scrollIntoView({ block: 'center' });
+  }).join('') || '<p class="note">Không có đề mục nào khớp từ khoá.</p>';
+
+  const body = Sheet.open('Mục lục & Bộ sách', `${seriesHtml}${filterHtml}<div id="toc-list">${renderChaps()}</div>`);
+  const listEl = body.querySelector('#toc-list');
+  listEl.onclick = (e) => { const b = e.target.closest('[data-seg]'); if (!b) return; Sheet.close(); P.jump(+b.dataset.seg); };
+  const tq = body.querySelector('#toc-q');
+  if (tq) tq.oninput = () => { listEl.innerHTML = renderChaps(foldVi(tq.value).trim()); };
+  const vsel = body.querySelector('#toc-vol-sel');
+  const openVol = async (vid) => {
+    if (!vid || vid === Reader.meta?.id) return;
+    const wasPlaying = P.playing;
+    Sheet.close();
+    await Reader.open(vid);
+    if (wasPlaying) P.play();
+  };
+  if (vsel) vsel.onchange = () => openVol(vsel.value);
+  const pv = body.querySelector('#toc-prev-vol'), nv = body.querySelector('#toc-next-vol');
+  if (pv && siblings.length >= 2) {
+    const idx = siblings.findIndex((x) => x.id === Reader.meta.id);
+    if (idx > 0) pv.onclick = () => openVol(siblings[idx - 1].id);
+  }
+  if (nv && siblings.length >= 2) {
+    const idx = siblings.findIndex((x) => x.id === Reader.meta.id);
+    if (idx >= 0 && idx < siblings.length - 1) nv.onclick = () => openVol(siblings[idx + 1].id);
+  }
+  const curEl = listEl.querySelector('.cur'); if (curEl) curEl.scrollIntoView({ block: 'center' });
 };
 
 $('#rd-more').onclick = () => {
@@ -2428,7 +3021,9 @@ $('#rd-more').onclick = () => {
     <div class="field"><label>Cỡ chữ</label><div class="row-btns">
       <button class="btn" data-fs="-1">A−</button><button class="btn" data-fs="1">A+</button></div></div>
     <div class="field"><label>Giao diện</label>${themeCtl()}</div>
+    <button class="menu-item" id="m-drive"><svg><use href="#i-headphones"/></svg>🚗 Chế độ Lái xe / Đi đường (Nút cực lớn)</button>
     <button class="menu-item" id="m-view"><svg><use href="#i-disc"/></svg>${$('#rd-np').hidden ? 'Xem ảnh bìa (chế độ đang nghe)' : 'Xem văn bản'}</button>
+    ${Reader.shareSig ? '' : '<button class="menu-item" id="m-share"><svg><use href="#i-share"/></svg>Chia sẻ link chỉ-nghe cho đồng nghiệp</button><button class="menu-item" id="m-cmp"><svg><use href="#i-law"/></svg>So sánh điểm mới với văn bản khác</button>'}
     <div class="field"><label>🌿 Tiếng nền tập trung / thư giãn (không tốn mạng)</label>
       <div class="seg-ctl">
         <button data-bg="off" class="${(S.bgSound || 'off') === 'off' ? 'sel' : ''}">Tắt</button>
@@ -2480,6 +3075,11 @@ $('#rd-more').onclick = () => {
   body.querySelector('#m-export').onclick = () => Exporter.open();
   body.querySelector('#m-dict').onclick = () => Pronounce.open();
   body.querySelector('#m-view').onclick = () => { Sheet.close(); toggleNowPlaying(); };
+  body.querySelector('#m-drive').onclick = () => { Sheet.close(); DriveMode.open(); };
+  const shB = body.querySelector('#m-share');
+  if (shB) shB.onclick = () => { Sheet.close(); if (Reader.meta) ShareDoc.share(Reader.meta.id, Reader.meta.title); };
+  const cmB = body.querySelector('#m-cmp');
+  if (cmB) cmB.onclick = () => { if (Reader.meta) DocCompare.open(Reader.meta.id); };
   body.addEventListener('click', (e) => {
     const fn = e.target.closest('[data-fn]');
     if (fn) {
@@ -2617,9 +3217,14 @@ const Summarizer = {
         lastData = await API.json('/api/summarize', { json: { title, segments: segments.slice(0, 12000), headings: headings.slice(0, 300), max_points: scope === 'chap' ? 6 : 8 } });
         const d = lastData;
         box.innerHTML = `
+          <div class="row-btns" style="margin-bottom:8px">
+            <button class="btn primary" id="sum-speak">▶ Nghe tóm tắt (~1′)</button>
+            <button class="btn primary" id="sum-pod" style="background:#0f766e">🎙️ Tọa đàm 2 người</button>
+          </div>
           <div class="row-btns" style="margin-bottom:10px">
-            <button class="btn primary" id="sum-speak">▶ Nghe bản tóm tắt (~1 phút)</button>
-            <button class="btn ghost" id="sum-save">➕ Lưu vào thư viện</button>
+            <button class="btn ghost" id="sum-quiz">🧠 Vấn đáp tự nhẩm</button>
+            <button class="btn ghost" id="sum-docx">📝 Xuất Word</button>
+            <button class="btn ghost" id="sum-save">➕ Lưu bài</button>
             <button class="btn ghost" id="sum-copy" style="flex:0 0 auto">📋</button>
           </div>
           <p class="note" style="margin:0 0 8px"><b>${esc(d.title)}</b> · Thời lượng bản gốc ~${d.est_read_min} phút</p>
@@ -2632,40 +3237,89 @@ const Summarizer = {
           ${d.questions?.length ? `<div class="sum-sec"><h4>🎯 Câu hỏi tự kiểm tra</h4>
             <ul class="sum-list">${d.questions.map((q) => `<li>${esc(q)}</li>`).join('')}</ul></div>` : ''}`;
 
-        const spBtn = box.querySelector('#sum-speak');
-        if (spBtn) spBtn.onclick = async () => {
-          if (!d.spoken_text) return;
+        const playCustomSegments = async (btn, idleLabel, items) => {
+          // items: [{text, voice, pauseMs}]
           P.pauseSilently();
           if (!previewAudio) { previewAudio = new Audio(); previewAudio.playsInline = true; }
-          if (!previewAudio.paused && previewAudio._sumPlaying) {
-            previewAudio.pause(); previewAudio._sumPlaying = false;
-            spBtn.textContent = '▶ Nghe bản tóm tắt (~1 phút)';
+          if (!previewAudio.paused && previewAudio._activeBtn === btn) {
+            previewAudio.pause(); previewAudio._activeBtn = null;
+            btn.textContent = idleLabel;
             return;
           }
           try { previewAudio.src = SILENT_URL; const p = previewAudio.play(); p && p.catch(() => {}); } catch (_) { /* */ }
-          spBtn.disabled = true; spBtn.textContent = 'Đang tạo giọng tóm tắt...';
+          btn.disabled = true; const orig = idleLabel; btn.textContent = 'Đang tạo âm thanh...';
           try {
-            const chunks = d.spoken_text.match(/.{1,520}(?:[.!?…]|$)/g) || [d.spoken_text.slice(0, 2800)];
+            const sem = 4;
+            const bufs = new Array(items.length);
+            let cur = 0;
+            const worker = async () => {
+              while (cur < items.length) {
+                const idx = cur++;
+                const it = items[idx];
+                const r = await API.req('/api/tts', { json: { text: it.text, voice: it.voice, tone: S.tone || 'normal', fallback: true } });
+                bufs[idx] = await r.arrayBuffer();
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(sem, items.length) }, () => worker()));
             const parts = [], meta = [];
-            const resArr = await Promise.all(chunks.slice(0, 6).map((txt) =>
-              API.req('/api/tts', { json: { text: txt.trim(), voice: serverVoice(), tone: S.tone || 'normal', fallback: true } }).then((r) => r.arrayBuffer())
-            ));
-            for (const ab of resArr) {
-              const p = MP3.clean(ab);
+            for (let idx = 0; idx < bufs.length; idx++) {
+              const p = MP3.clean(bufs[idx]);
               parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames });
+              const gap = items[idx].pauseMs || 450;
+              if (gap > 0 && idx < bufs.length - 1) {
+                const s = MP3.silence(gap, p.br);
+                parts.push(s.bytes); meta.push({ len: s.bytes.length, dur: s.dur, frames: s.frames });
+              }
             }
             parts.unshift(MP3.xing(meta));
             previewAudio.src = URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' }));
             previewAudio.playbackRate = S.speed;
-            previewAudio._sumPlaying = true;
-            previewAudio.onended = () => { previewAudio._sumPlaying = false; spBtn.textContent = '▶ Nghe lại bản tóm tắt'; };
+            previewAudio._activeBtn = btn;
+            previewAudio.onended = () => { previewAudio._activeBtn = null; btn.textContent = orig; };
             await previewAudio.play();
-            spBtn.textContent = '⏸ Tạm dừng nghe tóm tắt';
+            btn.textContent = '⏸ Tạm dừng';
           } catch (ex) {
             toast(ex.message);
-            spBtn.textContent = '▶ Nghe bản tóm tắt (~1 phút)';
-          } finally { spBtn.disabled = false; }
+            btn.textContent = orig;
+          } finally { btn.disabled = false; }
         };
+
+        const spBtn = box.querySelector('#sum-speak');
+        if (spBtn) spBtn.onclick = () => {
+          const chunks = (d.spoken_text || '').match(/.{1,520}(?:[.!?…]|$)/g) || [d.spoken_text];
+          playCustomSegments(spBtn, '▶ Nghe tóm tắt (~1′)', chunks.slice(0, 7).map((t) => ({ text: t.trim(), voice: serverVoice(), pauseMs: 350 })));
+        };
+
+        const podBtn = box.querySelector('#sum-pod');
+        if (podBtn) podBtn.onclick = () => {
+          const vs = CONFIG.voices || [];
+          const male = vs.some((v) => v.id === 'vn:Anh Khôi') ? 'vn:Anh Khôi' : serverVoice();
+          const fem = vs.some((v) => v.id === 'vn:Mỹ Duyên') ? 'vn:Mỹ Duyên' : serverVoice();
+          const turns = (d.dialogue || []).map((t) => ({
+            text: t.text,
+            voice: t.role === 'host' ? male : fem,
+            pauseMs: 650,
+          }));
+          if (!turns.length) return toast('Phần này quá ngắn để tạo tọa đàm');
+          playCustomSegments(podBtn, '🎙️ Tọa đàm 2 người', turns);
+        };
+
+        const qzBtn = box.querySelector('#sum-quiz');
+        if (qzBtn) qzBtn.onclick = () => {
+          const vs = CONFIG.voices || [];
+          const male = vs.some((v) => v.id === 'vn:Anh Khôi') ? 'vn:Anh Khôi' : serverVoice();
+          const fem = vs.some((v) => v.id === 'vn:Mỹ Duyên') ? 'vn:Mỹ Duyên' : serverVoice();
+          const seq = [];
+          for (const cItem of (d.quiz_cards || [])) {
+            seq.push({ text: cItem.q + ' Bạn có 5 giây để tự nhẩm câu trả lời.', voice: male, pauseMs: 5000 });
+            seq.push({ text: 'Đáp án trọng tâm là: ' + cItem.a, voice: fem, pauseMs: 1100 });
+          }
+          if (!seq.length) return toast('Chưa có câu hỏi vấn đáp cho phần này');
+          playCustomSegments(qzBtn, '🧠 Vấn đáp tự nhẩm', seq);
+        };
+
+        const dxBtn = box.querySelector('#sum-docx');
+        if (dxBtn) dxBtn.onclick = () => Bookmarks.exportDocx('all', d);
 
         const svBtn = box.querySelector('#sum-save');
         if (svBtn) svBtn.onclick = async () => {
@@ -2959,6 +3613,199 @@ const Stats = {
 $('#lib-stats').onclick = () => Stats.open();
 $('#goal-bar').onclick = () => Stats.open();
 
+/* ---------- ⚖️ Cổng Chính sách, Luật & Nghị quyết mới trực tuyến ---------- */
+const PolicyHub = {
+  kind: 'new',
+  open() {
+    const tabs = [
+      ['new', '🔥 Chính sách mới'],
+      ['law', '📜 Toàn văn Luật · NĐ'],
+      ['res', '🏛️ Nghị quyết mới'],
+      ['newpoints', '✨ Điểm mới hiệu lực'],
+    ];
+    const body = Sheet.open('⚖️ Chính sách, Luật & Nghị quyết mới', `
+      <p class="note" style="margin-top:0">Cập nhật trực tiếp từ <b>Cổng Xây dựng chính sách, pháp luật – Chính phủ</b>. Bấm vào văn bản nào là tải toàn văn và đọc cho bạn nghe ngay.</p>
+      <form id="pol-form" class="lib-toolbar" style="margin-bottom:8px">
+        <div class="search-box">
+          <svg><use href="#i-search"/></svg>
+          <input id="pol-q" type="text" placeholder="Tìm Luật, Nghị quyết, BHXH, đất đai, thuế..." autocomplete="off">
+        </div>
+        <button class="btn primary" type="submit" style="padding:10px 14px">Tìm</button>
+      </form>
+      <div class="shelves" id="pol-tabs">
+        ${tabs.map(([k, l]) => `<button type="button" class="shelf-chip ${k === this.kind ? 'on' : ''}" data-pkind="${k}">${l}</button>`).join('')}
+      </div>
+      <div id="pol-list" class="search-list"><p class="note">Đang lấy văn bản mới nhất từ Cổng Chính phủ...</p></div>`);
+
+    const listEl = body.querySelector('#pol-list'), qIn = body.querySelector('#pol-q');
+    let curItems = [];
+    const load = async (q = '') => {
+      listEl.innerHTML = '<p class="note">Đang tải danh sách văn bản chính thống...</p>';
+      try {
+        const url = q ? `/api/policies?q=${encodeURIComponent(q)}` : `/api/policies?kind=${encodeURIComponent(this.kind)}`;
+        const r = await API.json(url);
+        curItems = r.items || [];
+        if (!curItems.length) {
+          listEl.innerHTML = '<div class="empty"><p>Không tìm thấy văn bản phù hợp. Hãy thử từ khoá ngắn hơn (ví dụ: Luật Đất đai, Nghị quyết 57, lương hưu).</p></div>';
+          return;
+        }
+        listEl.innerHTML = curItems.map((it, idx) => `
+          <div class="policy-card">
+            <div class="policy-head">
+              <span class="p-badge ${it.full ? 'full' : ''}">${esc(it.badge || 'VĂN BẢN')}</span>
+              <span>${esc([it.source, it.date].filter(Boolean).join(' · '))}</span>
+            </div>
+            <div class="policy-title">${esc(it.title)}</div>
+            ${it.desc ? `<div class="policy-desc">${esc(it.desc)}</div>` : ''}
+            <div class="row-btns" style="margin-top:4px">
+              <button type="button" class="btn primary" data-pol-listen="${idx}" style="padding:9px 12px;font-size:14px">🎧 Tải về thư viện & Nghe ngay</button>
+            </div>
+          </div>`).join('');
+      } catch (e) {
+        listEl.innerHTML = `<p class="err">Không kết nối được nguồn văn bản: ${esc(e.message)}</p>`;
+      }
+    };
+
+    body.querySelector('#pol-form').onsubmit = (e) => {
+      e.preventDefault();
+      const q = qIn.value.trim();
+      if (q) body.querySelectorAll('[data-pkind]').forEach((x) => x.classList.remove('sel', 'on'));
+      load(q);
+    };
+    body.querySelector('#pol-tabs').onclick = (e) => {
+      const b = e.target.closest('[data-pkind]'); if (!b) return;
+      this.kind = b.dataset.pkind;
+      qIn.value = '';
+      body.querySelectorAll('[data-pkind]').forEach((x) => x.classList.toggle('on', x === b));
+      load('');
+    };
+    listEl.onclick = async (e) => {
+      const b = e.target.closest('[data-pol-listen]'); if (!b) return;
+      const it = curItems[+b.dataset.polListen];
+      if (!it) return;
+      P.unlock(); // mở khoá âm thanh iPhone ngay trong thao tác chạm
+      b.disabled = true; b.textContent = '⏳ Đang lấy toàn văn...';
+      try {
+        const { job_id } = await API.json('/api/extract-url', { json: { url: it.url } });
+        const job = await pollJob(job_id, (j) => { b.textContent = '⏳ ' + j.message; });
+        const id = await Library.saveFromServer(job.result.meta, job.result.doc);
+        Sheet.close();
+        await Library.render();
+        await Reader.open(id);
+        P.play();
+      } catch (ex) {
+        toast(ex.message, 5000);
+        b.disabled = false;
+        b.textContent = '🎧 Tải về thư viện & Nghe ngay';
+      }
+    };
+    load('');
+  },
+};
+$('#btn-policies').onclick = () => PolicyHub.open();
+
+/* ---------- ⚖️ So sánh điểm mới giữa 2 văn bản & 🔗 Chia sẻ chỉ-nghe & 🚗 Chế độ Lái xe ---------- */
+const DocCompare = {
+  async open(targetId) {
+    const docs = DB.db ? await DB.all('docs') : [];
+    const target = docs.find((d) => d.id === targetId);
+    const others = docs.filter((d) => d.id !== targetId);
+    if (!target || !others.length) return toast('Cần có ít nhất 2 tài liệu trong thư viện để đối chiếu điểm mới');
+    const body = Sheet.open('⚖️ Đối chiếu điểm mới / sửa đổi', `
+      <p class="note" style="margin-top:0">So sánh <b>"${esc(target.title)}"</b> với một văn bản gốc/cũ để tìm nhanh những nội dung, điều khoản mới được bổ sung hoặc thay đổi.</p>
+      <div class="field">
+        <label>Chọn văn bản gốc (hoặc bản cũ) để đối chiếu</label>
+        <select id="cmp-base">${others.map((d) => `<option value="${esc(d.id)}">${esc(d.title)}</option>`).join('')}</select>
+      </div>
+      <button class="btn primary block" id="cmp-go">🔎 Phân tích điểm mới</button>
+      <div id="cmp-res" style="margin-top:12px"></div>`);
+    body.querySelector('#cmp-go').onclick = async (e) => {
+      const btn = e.target; btn.disabled = true; btn.textContent = 'Đang đối chiếu...';
+      const resBox = body.querySelector('#cmp-res');
+      try {
+        const r = await API.json('/api/library/compare', { json: { base_id: body.querySelector('#cmp-base').value, target_id: targetId } });
+        resBox.innerHTML = `
+          <div class="sum-chip">Phát hiện <b>${r.new_count} đoạn có nội dung mới / sửa đổi</b> (và ${r.same_count} đoạn tương đồng).</div>
+          ${r.new_items?.length ? `<button class="btn primary block" id="cmp-listen" style="margin:8px 0">▶ Nghe AI đọc tổng hợp các điểm mới</button>
+          <div class="search-list">${r.new_items.map((it) => `
+            <button class="search-item" data-cmp-seg="${it.seg}">
+              <div class="s-meta"><span>${esc(it.chapter)}</span><span>Mới ~${it.novelty}%</span></div>
+              <div>${esc(it.text)}</div>
+            </button>`).join('')}</div>` : '<p class="note">Hai văn bản có nội dung gần như trùng khớp.</p>'}`;
+        const lBtn = resBox.querySelector('#cmp-listen');
+        if (lBtn) lBtn.onclick = async () => {
+          P.pauseSilently();
+          if (!previewAudio) { previewAudio = new Audio(); previewAudio.playsInline = true; }
+          try { previewAudio.src = SILENT_URL; const p = previewAudio.play(); p && p.catch(() => {}); } catch (_) { /* */ }
+          lBtn.disabled = true; lBtn.textContent = 'Đang tạo giọng đọc điểm mới...';
+          try {
+            const chunks = (r.spoken_text || '').match(/.{1,520}(?:[.!?…]|$)/g) || [r.spoken_text.slice(0, 2600)];
+            const abArr = await Promise.all(chunks.slice(0, 6).map((txt) =>
+              API.req('/api/tts', { json: { text: txt.trim(), voice: serverVoice(), tone: S.tone || 'normal', fallback: true } }).then((x) => x.arrayBuffer())
+            ));
+            const parts = [], meta = [];
+            for (const ab of abArr) { const p = MP3.clean(ab); parts.push(p.bytes); meta.push({ len: p.bytes.length, dur: p.dur, frames: p.frames }); }
+            parts.unshift(MP3.xing(meta));
+            previewAudio.src = URL.createObjectURL(new Blob(parts, { type: 'audio/mpeg' }));
+            await previewAudio.play();
+            lBtn.textContent = '🔊 Đang đọc tổng hợp điểm mới';
+          } catch (ex) { toast(ex.message); lBtn.textContent = '▶ Nghe AI đọc tổng hợp các điểm mới'; }
+          finally { lBtn.disabled = false; }
+        };
+        resBox.onclick = async (ev) => {
+          const sb = ev.target.closest('[data-cmp-seg]'); if (!sb) return;
+          const seg = +sb.dataset.cmpSeg;
+          P.unlock();
+          Sheet.close();
+          if (Reader.meta?.id !== targetId) await Reader.open(targetId);
+          P.jump(seg, true);
+          P.play();
+        };
+      } catch (ex) { resBox.innerHTML = `<p class="err">${esc(ex.message)}</p>`; }
+      finally { btn.disabled = false; btn.textContent = '🔎 Phân tích điểm mới'; }
+    };
+  },
+};
+
+const ShareDoc = {
+  async share(docId, title) {
+    try {
+      const r = await API.json(`/api/share/${encodeURIComponent(docId)}`, { method: 'POST' });
+      const url = `${location.origin}${location.pathname}#share=${encodeURIComponent(r.doc_id)}.${encodeURIComponent(r.sig)}`;
+      if (navigator.share) {
+        try { await navigator.share({ title: `Nghe tài liệu: ${title}`, text: `Mời bạn nghe văn bản "${title}":`, url }); return; }
+        catch (_) { /* người dùng đóng bảng chia sẻ -> chép link */ }
+      }
+      await navigator.clipboard.writeText(url);
+      toast('🔗 Đã sao chép link chia sẻ chỉ-nghe (gửi qua Zalo không lộ mật khẩu)', 5000);
+    } catch (e) { toast('Không tạo được link chia sẻ: ' + e.message); }
+  },
+};
+
+const DriveMode = {
+  open() {
+    $('#drive-view').hidden = false;
+    this.sync();
+  },
+  close() { $('#drive-view').hidden = true; },
+  sync() {
+    const dv = $('#drive-view');
+    if (!dv || dv.hidden) return;
+    const c = P.chapterAt(P.cur);
+    $('#drive-chap').textContent = c >= 0 ? P.chapters[c].title : (Reader.meta?.title || '');
+    $('#drive-text').textContent = P.segs[P.cur]?.t || 'Chạm để bắt đầu nghe';
+    $('#drive-play').textContent = P.playing ? '⏸ Tạm dừng' : '▶ Phát tiếp';
+  },
+};
+$('#drive-close').onclick = () => DriveMode.close();
+$('#drive-tap').onclick = () => { P.toggle(); DriveMode.sync(); };
+$('#drive-play').onclick = () => { P.toggle(); DriveMode.sync(); };
+$('#drive-rew').onclick = () => P.seek(-15);
+$('#drive-fwd').onclick = () => P.seek(15);
+$('#drive-prev').onclick = () => P.prev();
+$('#drive-next').onclick = () => P.next();
+$('#drive-bm').onclick = () => Bookmarks.quickToggle('yellow');
+
 /* ---------- cài đặt chung ---------- */
 let installEvt = null;
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; });
@@ -3044,6 +3891,17 @@ $('#lib-settings').onclick = async () => {
     }).catch(() => {});
   }
   applyVoiceConfig();
+
+  // Nếu mở từ đường link chia sẻ chỉ-nghe (#share=docId.sig) -> vào thẳng bài đọc, không cần mật khẩu thư viện chính
+  const sh = location.hash.match(/^#share=([^.]+)\.([A-Za-z0-9_-]+)$/);
+  if (sh) {
+    try {
+      const r = await API.json(`/api/share/${encodeURIComponent(sh[1])}?s=${encodeURIComponent(sh[2])}`, { noAuthRedirect: true });
+      return Reader.open(sh[1], { sig: sh[2], meta: r.meta, content: r.content });
+    } catch (e) {
+      toast(e.message || 'Link chia sẻ không hợp lệ', 6000);
+    }
+  }
 
   if (CONFIG.password_required && !API.token) return showLogin();
   if (CONFIG.password_required && gotFreshCfg) {

@@ -768,6 +768,167 @@ def extract_images(images: list[bytes], progress: Progress = _noop) -> list[dict
     return blocks
 
 
+def _clean_md_inline(s: str) -> str:
+    s = re.sub(r"<sup[^>]*>.*?</sup>", " ", s, flags=re.I | re.S)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", s)
+    s = re.sub(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}", r"\1", s)
+    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"[_─━═\-]{3,}", " ", s)
+    return re.sub(r"\s+", " ", s).strip(" ,;-")
+
+
+def extract_xlsx(data: bytes, progress: Progress = _noop) -> list[dict]:
+    """Đọc bảng tính Excel (.xlsx) thuần Python, ghép tiêu đề cột với giá trị để nghe tự nhiên."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as e:
+        raise ExtractError("File Excel (.xlsx) bị hỏng.") from e
+    progress(0.2, "Đang đọc bảng tính Excel...")
+    shared: list[str] = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        sroot = ET.fromstring(z.read("xl/sharedStrings.xml"))
+        for si in sroot:
+            if _xml_local(si.tag) == "si":
+                shared.append("".join(t.text or "" for t in si.iter() if _xml_local(t.tag) == "t").strip())
+
+    sheet_titles: list[str] = []
+    if "xl/workbook.xml" in z.namelist():
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        for el in wb.iter():
+            if _xml_local(el.tag) == "sheet" and el.get("name"):
+                sheet_titles.append(el.get("name", "").strip())
+
+    sheets = sorted(
+        (n for n in z.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+        key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)),
+    )
+    blocks: list[dict] = []
+
+    def col_idx(ref: str) -> int:
+        letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+        n = 0
+        for ch in letters:
+            n = n * 26 + (ord(ch) - 64)
+        return max(0, n - 1)
+
+    for s_idx, sname in enumerate(sheets):
+        root = ET.fromstring(z.read(sname))
+        rows: list[list[str]] = []
+        for row_el in root.iter():
+            if _xml_local(row_el.tag) != "row":
+                continue
+            vals: dict[int, str] = {}
+            for c_el in row_el:
+                if _xml_local(c_el.tag) != "c":
+                    continue
+                ci = col_idx(c_el.get("r") or "A1")
+                ctype = c_el.get("t") or ""
+                val = ""
+                if ctype == "inlineStr":
+                    val = "".join(t.text or "" for t in c_el.iter() if _xml_local(t.tag) == "t")
+                else:
+                    for ch in c_el:
+                        if _xml_local(ch.tag) == "v" and ch.text is not None:
+                            raw_v = ch.text.strip()
+                            if ctype == "s" and raw_v.isdigit() and int(raw_v) < len(shared):
+                                val = shared[int(raw_v)]
+                            else:
+                                val = raw_v
+                val = re.sub(r"\s+", " ", val).strip()
+                if val:
+                    vals[ci] = val
+            if vals:
+                max_c = min(40, max(vals) + 1)
+                rows.append([vals.get(k, "") for k in range(max_c)])
+        if not rows:
+            continue
+        stitle = sheet_titles[s_idx] if s_idx < len(sheet_titles) else f"Bảng {s_idx + 1}"
+        if len(sheets) > 1 or stitle:
+            blocks.append({"text": stitle, "kind": "h", "level": 1})
+        header: list[str] = []
+        for r in rows:
+            non_empty = [x for x in r if x]
+            if not non_empty:
+                continue
+            if not header and len(non_empty) >= 2 and all(len(x) < 60 and not x.replace(".", "").isdigit() for x in non_empty):
+                header = r
+                continue
+            if header and len(non_empty) >= 2:
+                pairs = [f"{header[idx]}: {val}" if (idx < len(header) and header[idx]) else val
+                         for idx, val in enumerate(r) if val]
+                line = "; ".join(pairs)
+            else:
+                line = ", ".join(non_empty)
+            if not line.endswith((".", "!", "?")):
+                line += "."
+            blocks.append({"text": line, "kind": "p"})
+        progress((s_idx + 1) / max(1, len(sheets)), f"Đang đọc bảng {s_idx + 1}/{len(sheets)}...")
+    if not blocks:
+        raise ExtractError("File Excel không có dữ liệu chữ nào để đọc.")
+    return blocks
+
+
+def extract_csv_bytes(data: bytes) -> list[dict]:
+    import csv
+
+    txt = decode_text(data)
+    reader = csv.reader(io.StringIO(txt))
+    blocks: list[dict] = []
+    header: list[str] = []
+    for row in reader:
+        cells = [re.sub(r"\s+", " ", c).strip() for c in row]
+        non_empty = [c for c in cells if c]
+        if not non_empty:
+            continue
+        if not header and len(non_empty) >= 2:
+            header = cells
+            continue
+        if header and len(non_empty) >= 2:
+            line = "; ".join(f"{header[i]}: {v}" if (i < len(header) and header[i]) else v for i, v in enumerate(cells) if v)
+        else:
+            line = ", ".join(non_empty)
+        blocks.append({"text": line if line.endswith(".") else line + ".", "kind": "p"})
+    if not blocks:
+        raise ExtractError("File CSV rỗng.")
+    return blocks
+
+
+def extract_zip(data: bytes, progress: Progress = _noop) -> list[dict]:
+    """Giải nén gói .zip chứa nhiều tài liệu (Word, PDF, Excel, TXT...) và ghép liền mạch."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as e:
+        raise ExtractError("File .zip bị hỏng.") from e
+    entries = [
+        info for info in z.infolist()
+        if not info.is_dir()
+        and not info.filename.startswith("__MACOSX/")
+        and os.path.splitext(info.filename.lower())[1] in (SUPPORTED - {".zip"})
+    ]
+    if not entries:
+        raise ExtractError("Trong gói .zip không có file tài liệu nào được hỗ trợ (PDF, Word, Excel, EPUB, TXT...).")
+    entries = entries[:30]
+    blocks: list[dict] = []
+    unpacked = 0
+    for idx, info in enumerate(entries):
+        if info.file_size > 80 * 1024 * 1024 or unpacked + info.file_size > 150 * 1024 * 1024:
+            continue
+        unpacked += info.file_size
+        base = os.path.basename(info.filename)
+        clean_title = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", base).replace("_", " ").strip()
+        progress(idx / len(entries), f"Đang đọc file {idx + 1}/{len(entries)} trong gói ZIP: {base}...")
+        try:
+            sub_blocks = extract(base, z.read(info.filename))
+        except Exception:  # noqa: BLE001
+            continue
+        if sub_blocks:
+            if len(entries) > 1 and clean_title:
+                blocks.append({"text": clean_title, "kind": "h", "level": 1})
+            blocks.extend(sub_blocks)
+    if not blocks:
+        raise ExtractError("Không trích xuất được nội dung từ các file trong gói .zip.")
+    return blocks
 # ----------------------------------------------------------------------------- bài báo từ đường link
 def _check_public_url(url: str) -> None:
     import ipaddress
@@ -830,8 +991,11 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
             raw = brotli.decompress(raw)
     except Exception as e:  # noqa: BLE001
         raise ExtractError("Không giải nén được nội dung trang web.") from e
+    low_url = url.lower().split("?", 1)[0]
     if "pdf" in ctype or raw[:5] == b"%PDF-":
         return "", extract_pdf(raw, progress)
+    if low_url.endswith((".docx", ".doc", ".rtf", ".odt", ".xlsx", ".epub")):
+        return os.path.basename(low_url), extract(low_url, raw, progress)
     progress(0.6, "Đang lấy nội dung chính của bài...")
     m = re.search(rb'charset=["\']?([\w-]+)', raw[:4000])
     try:
@@ -852,21 +1016,22 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
                 continue
             if para.startswith("|"):  # bảng markdown -> mỗi hàng một đoạn, các ô cách nhau dấu phẩy
                 for row in para.splitlines():
-                    cells = [c.strip() for c in row.strip().strip("|").split("|")]
+                    cells = [_clean_md_inline(c) for c in row.strip().strip("|").split("|")]
                     cells = [c for c in cells if c and not re.fullmatch(r":?-{2,}:?", c)]
                     if cells:
                         blocks.append({"text": ", ".join(cells), "kind": "p"})
                 continue
             h = re.match(r"^(#{1,6})\s+(.*)", para)
             if h:
-                blocks.append({"text": h.group(2), "kind": "h", "level": len(h.group(1))})
+                ht = _clean_md_inline(h.group(2))
+                if ht:
+                    blocks.append({"text": ht, "kind": "h", "level": len(h.group(1))})
             else:
                 para = re.sub(r"^[-*]\s+", "", para, flags=re.M)
-                para = re.sub(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}", r"\1", para)  # bỏ định dạng markdown
-                para = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", para)       # [chữ](link) -> chữ
-                para = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", para)  # bỏ ký tự thoát markdown "1\."
                 buf_lines: list[str] = []
-                for ln in (l.strip() for l in para.splitlines() if l.strip()):
+                for ln in (_clean_md_inline(l) for l in para.splitlines()):
+                    if not ln:
+                        continue
                     if len(ln) <= 200 and _INLINE_HEADING_LINE.match(ln):
                         if buf_lines:
                             blocks.append({"text": " ".join(buf_lines), "kind": "p"})
@@ -880,6 +1045,24 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
         pass
     if not blocks:
         blocks = html_to_blocks(html)
+    # Nếu trang văn bản luật chỉ có lời dẫn ngắn (< 1600 ký tự) nhưng nhúng kèm link PDF/Word toàn văn -> tự tải file đính kèm
+    if sum(len(b.get("text", "")) for b in blocks) < 1600:
+        from urllib.parse import urljoin
+
+        att = re.search(r'(?:href|src)=["\']([^"\']+?\.(?:pdf|docx|doc)(?:\?[^"\']*)?)["\']', html, re.I)
+        if att:
+            att_url = urljoin(url, att.group(1).strip())
+            try:
+                _check_public_url(att_url)
+                progress(0.75, "Đang tải file văn bản toàn văn đính kèm...")
+                areq = urllib.request.Request(att_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(areq, timeout=30) as ar:
+                    araw = ar.read(30 * 1024 * 1024)
+                att_blocks = extract(att_url.split("?", 1)[0], araw, progress)
+                if att_blocks:
+                    blocks.extend(att_blocks)
+            except Exception:  # noqa: BLE001
+                pass
     if not title:
         t = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
         title = re.sub(r"\s+", " ", t.group(1)).strip() if t else url
@@ -889,7 +1072,10 @@ def extract_url(url: str, progress: Progress = _noop) -> tuple[str, list[dict]]:
 
 
 # ----------------------------------------------------------------------------- dispatcher
-SUPPORTED = {".pdf", ".docx", ".doc", ".rtf", ".odt", ".pptx", ".epub", ".fb2", ".txt", ".md", ".html", ".htm"} | IMAGE_EXT
+SUPPORTED = {
+    ".pdf", ".docx", ".doc", ".rtf", ".odt", ".pptx", ".xlsx", ".csv",
+    ".epub", ".fb2", ".txt", ".md", ".html", ".htm", ".zip",
+} | IMAGE_EXT
 
 
 def extract(filename: str, data: bytes, progress: Progress = _noop) -> list[dict]:
@@ -897,6 +1083,12 @@ def extract(filename: str, data: bytes, progress: Progress = _noop) -> list[dict
     ext = os.path.splitext(name)[1]
     if ext == ".pdf" or data[:5] == b"%PDF-":
         return extract_pdf(data, progress)
+    if ext == ".zip":
+        return extract_zip(data, progress)
+    if ext in (".xlsx", ".xlsm"):
+        return extract_xlsx(data, progress)
+    if ext == ".csv":
+        return extract_csv_bytes(data)
     if ext == ".docx" or ext == ".docm" or ext == ".dotx":
         return extract_docx(data, progress)
     if ext in (".doc", ".dot"):
@@ -915,8 +1107,10 @@ def extract(filename: str, data: bytes, progress: Progress = _noop) -> list[dict
         return extract_image(data, progress)
     if ext in (".html", ".htm", ".xhtml"):
         return html_to_blocks(decode_text(data))
-    if ext in (".txt", ".md", ".text", ".csv"):
+    if ext in (".txt", ".md", ".text"):
         return text_to_blocks(decode_text(data))
+    if ext == ".xls":
+        raise ExtractError("File Excel đời cũ (.xls) chưa hỗ trợ trực tiếp. Hãy mở bằng Excel → Lưu thành .xlsx hoặc .pdf.")
     if ext == ".ppt":
         raise ExtractError("File PowerPoint đời cũ (.ppt) chưa hỗ trợ. Hãy mở bằng PowerPoint → Lưu thành .pptx.")
     if ext in (".mobi", ".azw", ".azw3"):

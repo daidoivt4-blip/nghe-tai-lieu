@@ -194,4 +194,56 @@ def summarize_segments(
         "questions": questions[:4],
         "spoken_text": " ".join(spoken_parts),
         "est_read_min": max(1, round(total_chars / 900)),
+        "dialogue": _build_dialogue(title, points, outline, metrics),
+        "quiz_cards": _build_quiz_cards(title, points, outline, metrics),
     }
+
+
+def _build_dialogue(title: str, points: list[str], outline: list[str], metrics: list[str]) -> list[dict]:
+    """Biên tập kịch bản Tọa đàm 2 phát thanh viên (Nam đặt vấn đề - Nữ phân tích trọng tâm)."""
+    turns: list[dict] = [
+        {
+            "role": "host",
+            "text": f"Chào mừng bạn đến với bản tin tọa đàm nhanh. Hôm nay chúng ta cùng điểm qua những nội dung cốt lõi nhất của: {title}. Trước hết, xin được hỏi tinh thần và luận điểm mở đầu quan trọng nhất của phần này là gì?",
+        }
+    ]
+    if points:
+        p_first = points[0] if points[0].endswith((".", "!", "?")) else points[0] + "."
+        turns.append({"role": "expert", "text": f"Điểm cốt lõi đầu tiên cần nắm vững là: {p_first}"})
+    if len(points) >= 2:
+        mid = " ".join(p if p.endswith((".", "!", "?")) else p + "." for p in points[1:3])
+        turns.append({"role": "host", "text": "Vậy văn bản triển khai những định hướng và nhiệm vụ trọng tâm nào tiếp theo?"})
+        turns.append({"role": "expert", "text": mid})
+    if metrics:
+        m_txt = " ".join(m if m.endswith((".", "!", "?")) else m + "." for m in metrics[:3])
+        turns.append({"role": "host", "text": "Về các con số chỉ tiêu cụ thể hoặc mốc thời gian hiệu lực, chúng ta cần đặc biệt lưu ý những con số nào?"})
+        turns.append({"role": "expert", "text": f"Các con số và mốc quan trọng nhất gồm: {m_txt}"})
+    if len(points) >= 4:
+        tail = " ".join(p if p.endswith((".", "!", "?")) else p + "." for p in points[3:6])
+        turns.append({"role": "host", "text": "Còn về giải pháp thực hiện và yêu cầu đặt ra trong thực tiễn thì sao?"})
+        turns.append({"role": "expert", "text": tail})
+    elif outline:
+        o_txt = "; ".join(outline[:4]) + "."
+        turns.append({"role": "host", "text": "Nếu nhìn tổng thể cấu trúc để dễ theo dõi khi nghe toàn văn, phần này gồm những đề mục chính nào?"})
+        turns.append({"role": "expert", "text": f"Cấu trúc chính đi qua các mục: {o_txt}"})
+    turns.append({
+        "role": "host",
+        "text": "Xin cảm ơn phần phân tích rất súc tích. Bây giờ bạn có thể bấm phát toàn văn để nghe chi tiết từng điều khoản.",
+    })
+    return turns
+
+
+def _build_quiz_cards(title: str, points: list[str], outline: list[str], metrics: list[str]) -> list[dict]:
+    """Tạo bộ thẻ Vấn đáp bằng tai (Câu hỏi -> nghỉ tự nhẩm -> Đáp án cốt lõi)."""
+    cards: list[dict] = []
+    for idx, pt in enumerate(points[:4], 1):
+        head = outline[idx - 1] if idx - 1 < len(outline) else f"luận điểm trọng tâm số {idx} của {title[:65]}"
+        clean_h = re.sub(r"^(?:câu|chương|phần|mục|điều)\s+\S+\s*[:.\-–—)]?\s*", "", head, flags=re.I).strip()
+        q = f"Câu hỏi ôn tập số {idx}: Hãy nhẩm lại nội dung cốt lõi về {clean_h or head}?"
+        cards.append({"q": q, "a": pt if pt.endswith((".", "!", "?")) else pt + "."})
+    if metrics:
+        cards.append({
+            "q": f"Câu hỏi số {len(cards) + 1}: Những con số chỉ tiêu hoặc mốc năm quan trọng nào cần ghi nhớ trong phần này?",
+            "a": " ".join(m if m.endswith((".", "!", "?")) else m + "." for m in metrics[:3]),
+        })
+    return cards

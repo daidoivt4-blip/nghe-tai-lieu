@@ -16,7 +16,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import speechnorm
+from . import catalog, speechnorm
 
 log = logging.getLogger("store")
 
@@ -113,46 +113,17 @@ class _GitHubBackend:
 
 META_FIELDS = (
     "id", "title", "ext", "added", "chars", "segCount", "pos", "finished",
-    "updated", "opened", "cat", "fav", "bookmarks",
-)
-
-_LAW_RE = re.compile(
-    r"\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|nq[-/]|nđ[-/]|qđ[-/]|tt[-/])\b",
-    re.I,
-)
-_STUDY_RE = re.compile(
-    r"\b(ôn thi|ôn tập|câu hỏi|bộ\s*\d+\s*câu|đề cương|bài giảng|giáo trình|chuyên đề|bài tập|trắc nghiệm|lý luận|tài liệu học)\b",
-    re.I,
-)
-_BOOK_RE = re.compile(r"\b(sách|tiểu thuyết|truyện|hồi ký|tuyển tập|tập\s+\d)\b", re.I)
-
-
-_LAW_FOLD_RE = re.compile(
-    r"\b(nghi quyet|nghi dinh|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che)\b",
-    re.I,
-)
-_STUDY_FOLD_RE = re.compile(
-    r"\b(on thi|on tap|cau hoi|bo\s*\d+\s*cau|de cuong|bai giang|giao trinh|chuyen de|bai tap|trac nghiem)\b",
-    re.I,
+    "updated", "opened", "cat", "cat_manual", "fav", "bookmarks",
+    "series", "series_manual", "vol", "code", "sub", "cver",
 )
 
 
 def _fold_vi(s: str) -> str:
-    nfd = unicodedata.normalize("NFD", s or "")
-    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("đ", "d").replace("Đ", "d").lower()
+    return catalog.fold_vi(s)
 
 
 def auto_category(title: str, ext: str = "", chars: int = 0) -> str:
-    t = (title or "").strip()
-    ft = _fold_vi(t)
-    e = (ext or "").lower().lstrip(".")
-    if _LAW_RE.search(t) or _LAW_FOLD_RE.search(ft):
-        return "law"
-    if _STUDY_RE.search(t) or _STUDY_FOLD_RE.search(ft):
-        return "study"
-    if e in ("epub", "fb2") or chars >= 120_000 or _BOOK_RE.search(t):
-        return "book"
-    return "article"
+    return catalog.auto_category(title, ext, chars)
 
 
 def _clean_bookmarks(raw) -> list[dict]:
@@ -160,7 +131,8 @@ def _clean_bookmarks(raw) -> list[dict]:
         return []
     out: list[dict] = []
     seen: set[int] = set()
-    for item in raw[:200]:
+    valid_colors = {"yellow", "blue", "green", "red"}
+    for item in raw[:300]:
         if not isinstance(item, dict):
             continue
         try:
@@ -170,8 +142,10 @@ def _clean_bookmarks(raw) -> list[dict]:
         if seg in seen:
             continue
         seen.add(seg)
+        col = str(item.get("color") or "yellow").strip().lower()
         out.append({
             "seg": seg,
+            "color": col if col in valid_colors else "yellow",
             "note": str(item.get("note") or "").strip()[:240],
             "t": str(item.get("t") or "").strip()[:240],
             "at": int(item.get("at") or int(time.time() * 1000)),
@@ -241,6 +215,17 @@ class Store:
             except Exception as e:  # noqa: BLE001
                 log.error("settings.json lỗi: %s", e)
         speechnorm.set_custom_abbr(self.settings.get("custom_abbr") or {})
+        if self.library and any(not d.get("sub") for d in self.library.values()):
+            try:
+                res = self.organize_library(deduplicate=False)
+                if res["repaired_encoding"] or res["recataloged"]:
+                    log.info(
+                        "Tự động chuẩn hóa kho sách: %d sửa bảng mã, %d biên mục khoa học",
+                        res["repaired_encoding"],
+                        res["recataloged"],
+                    )
+            except Exception as e:  # noqa: BLE001
+                log.warning("Chuẩn hóa kho sách khi khởi động lỗi: %s", e)
         log.info("Thư viện: %d tài liệu (%s)", len(self.library), DATA_DIR)
 
     @property
@@ -273,11 +258,20 @@ class Store:
         return json.loads(p.read_text("utf-8"))
 
     def add(self, meta: dict, content: dict) -> dict:
+        repaired, did_repair = catalog.repair_stored_content(content)
+        if did_repair:
+            content = {"paragraphs": repaired["paragraphs"], "chapters": repaired["chapters"]}
         meta = {k: meta.get(k) for k in META_FIELDS}
-        meta["updated"] = meta.get("updated") or int(time.time() * 1000)
-        if not meta.get("cat"):
-            meta["cat"] = auto_category(meta.get("title", ""), meta.get("ext", ""), int(meta.get("chars") or 0))
+        now_ms = int(time.time() * 1000)
+        meta["updated"] = meta.get("updated") or now_ms
+        meta["cver"] = int(meta.get("cver") or now_ms)
+        if did_repair:
+            meta["chars"] = repaired["chars"]
+            meta["segCount"] = sum(len(p.get("s") or []) for p in content["paragraphs"])
+        meta = catalog.catalog_document(meta, content, auto_retitle=True)
+        meta = {k: meta.get(k) for k in META_FIELDS}
         meta["fav"] = bool(meta.get("fav", False))
+        meta["vol"] = int(meta.get("vol") or 0)
         meta["bookmarks"] = _clean_bookmarks(meta.get("bookmarks"))
         with self.lock:
             p = self.docs_dir / f"{_safe(meta['id'])}.json"
@@ -297,14 +291,136 @@ class Store:
             upd = int(fields.get("updated") or time.time() * 1000)
             if upd < (meta.get("updated") or 0):
                 return meta  # dữ liệu cũ hơn -> bỏ qua (thiết bị khác đã cập nhật mới hơn)
-            for k in ("pos", "finished", "opened", "title", "cat", "fav"):
+            for k in ("pos", "finished", "opened", "title", "cat", "fav", "sub", "code"):
                 if k in fields and fields[k] is not None:
                     meta[k] = fields[k]
+            if "cat_manual" in fields and fields["cat_manual"] is not None:
+                meta["cat_manual"] = bool(fields["cat_manual"])
+            elif "cat" in fields and fields["cat"] is not None:
+                meta["cat_manual"] = True
+            if "series" in fields and fields["series"] is not None:
+                meta["series"] = str(fields["series"]).strip()[:120]
+                meta["series_manual"] = bool(fields.get("series_manual", True))
+            if "vol" in fields and fields["vol"] is not None:
+                try:
+                    meta["vol"] = max(0, min(999, int(fields["vol"])))
+                except (TypeError, ValueError):
+                    pass
             if "bookmarks" in fields and fields["bookmarks"] is not None:
                 meta["bookmarks"] = _clean_bookmarks(fields["bookmarks"])
             meta["updated"] = upd
             self._write_library()
             return meta
+
+    def organize_library(self, deduplicate: bool = False) -> dict:
+        """Chuẩn hóa toàn bộ Kho sách: sửa font cũ TCVN3/VNI, nhận diện Bộ sách & số tập, phân tủ khoa học và gộp bản trùng."""
+        repaired_cnt = 0
+        catalog_cnt = 0
+        merged_dups = 0
+        now_ms = int(time.time() * 1000)
+
+        with self.lock:
+            doc_ids = list(self.library.keys())
+
+        for doc_id in doc_ids:
+            meta = self.get_meta(doc_id)
+            if not meta:
+                continue
+            content = self.get_content(doc_id)
+            new_content = content
+            did_repair = False
+            if content:
+                repaired, did_repair = catalog.repair_stored_content(content)
+                if did_repair:
+                    new_content = {"paragraphs": repaired["paragraphs"], "chapters": repaired["chapters"]}
+
+            enriched = catalog.catalog_document(meta, new_content, auto_retitle=True)
+            new_meta = {k: enriched.get(k) for k in META_FIELDS}
+            new_meta["fav"] = bool(meta.get("fav", False))
+            new_meta["bookmarks"] = _clean_bookmarks(meta.get("bookmarks"))
+            new_meta["vol"] = int(new_meta.get("vol") or 0)
+
+            if did_repair and new_content:
+                repaired_cnt += 1
+                new_meta["chars"] = sum(sum(len(s) for s in (p.get("s") or [])) for p in new_content["paragraphs"])
+                new_meta["segCount"] = sum(len(p.get("s") or []) for p in new_content["paragraphs"])
+                new_meta["pos"] = min(int(meta.get("pos") or 0), max(0, new_meta["segCount"] - 1))
+                new_meta["cver"] = now_ms
+
+            meta_changed = any(
+                new_meta.get(k) != meta.get(k)
+                for k in ("title", "cat", "series", "vol", "code", "sub", "chars", "segCount", "cver")
+            )
+            if did_repair or meta_changed:
+                if meta_changed:
+                    catalog_cnt += 1
+                new_meta["updated"] = now_ms
+                with self.lock:
+                    if did_repair and new_content:
+                        p = self.docs_dir / f"{_safe(doc_id)}.json"
+                        p.write_text(json.dumps(new_content, ensure_ascii=False, separators=(",", ":")), "utf-8")
+                        self.dirty_files.add(f"docs/{p.name}")
+                    self.library[doc_id] = new_meta
+
+        # Phát hiện bản tải trùng (cùng tên chuẩn + định dạng + độ dài chênh < 3%)
+        dup_groups: dict[tuple[str, str], list[dict]] = {}
+        with self.lock:
+            for d in self.library.values():
+                key = (_fold_vi(d.get("title") or "").strip(), str(d.get("ext") or "").lower())
+                if key[0]:
+                    dup_groups.setdefault(key, []).append(d)
+
+        dup_candidates = 0
+        to_remove: list[str] = []
+        for grp in dup_groups.values():
+            if len(grp) < 2:
+                continue
+            # Sắp xếp giữ lại bản có nhiều đánh dấu / tiến độ đọc cao nhất / mở gần nhất
+            grp.sort(
+                key=lambda x: (
+                    len(x.get("bookmarks") or []),
+                    1 if x.get("fav") else 0,
+                    int(x.get("pos") or 0),
+                    int(x.get("opened") or 0),
+                    int(x.get("added") or 0),
+                ),
+                reverse=True,
+            )
+            keeper = grp[0]
+            k_chars = max(1, int(keeper.get("chars") or 0))
+            for other in grp[1:]:
+                o_chars = int(other.get("chars") or 0)
+                if abs(k_chars - o_chars) / k_chars <= 0.03:
+                    dup_candidates += 1
+                    if deduplicate:
+                        # Gộp đánh dấu từ bản phụ sang bản chính trước khi xóa bản phụ
+                        merged_bms = _clean_bookmarks([*(keeper.get("bookmarks") or []), *(other.get("bookmarks") or [])])
+                        if merged_bms != keeper.get("bookmarks"):
+                            keeper["bookmarks"] = merged_bms
+                            keeper["updated"] = now_ms
+                        if other.get("fav") and not keeper.get("fav"):
+                            keeper["fav"] = True
+                            keeper["updated"] = now_ms
+                        to_remove.append(other["id"])
+
+        if deduplicate and to_remove:
+            for rid in to_remove:
+                self.delete(rid)
+                merged_dups += 1
+
+        with self.lock:
+            if repaired_cnt or catalog_cnt or merged_dups:
+                self._write_library()
+                self.urgent = True
+
+        return {
+            "total": len(self.library),
+            "repaired_encoding": repaired_cnt,
+            "recataloged": catalog_cnt,
+            "duplicates_found": dup_candidates,
+            "duplicates_merged": merged_dups,
+            "docs": self.list(),
+        }
 
     def get_pronounce(self) -> dict[str, str]:
         return speechnorm.get_custom_abbr()
@@ -347,6 +463,126 @@ class Store:
             if changed:
                 self._write_settings()
             return {"goal_min": int(self.settings.get("goal_min") or 30), "days": dict(days)}
+
+    def search_all(self, query: str, max_docs: int = 25, per_doc: int = 8) -> list[dict]:
+        """Quét từ khoá (có dấu hoặc không dấu, bỏ qua dấu phẩy/ngoặc giữa câu) xuyên toàn bộ kho sách."""
+        fq_raw = _fold_vi(query).strip()
+        fq_clean = re.sub(r"[^a-z0-9]+", " ", fq_raw).strip()
+        if len(fq_raw) < 2:
+            return []
+        docs = self.list()
+        results: list[dict] = []
+        for meta in docs:
+            content = self.get_content(meta["id"])
+            if not content:
+                continue
+            paras = content.get("paragraphs") or []
+            chaps = content.get("chapters") or []
+            para_chap: dict[int, str] = {}
+            for c in chaps:
+                para_chap[int(c.get("p") or 0)] = str(c.get("title") or "")
+            cur_chap = "Đầu tài liệu"
+            seg_idx = 0
+            total_hits = 0
+            matches: list[dict] = []
+            for pi, p in enumerate(paras):
+                if pi in para_chap:
+                    cur_chap = para_chap[pi]
+                for s in (p.get("s") or []):
+                    fs = _fold_vi(s)
+                    if fq_raw in fs or (len(fq_clean) >= 2 and fq_clean in re.sub(r"[^a-z0-9]+", " ", fs)):
+                        total_hits += 1
+                        if len(matches) < per_doc:
+                            matches.append({"seg": seg_idx, "chapter": cur_chap[:90], "text": s[:240]})
+                    seg_idx += 1
+            if total_hits > 0:
+                results.append({
+                    "doc_id": meta["id"],
+                    "title": meta.get("title") or "Tài liệu",
+                    "cat": meta.get("cat") or "article",
+                    "total_hits": total_hits,
+                    "matches": matches,
+                })
+                if len(results) >= max_docs:
+                    break
+        results.sort(key=lambda r: r["total_hits"], reverse=True)
+        return results
+
+    def compare_docs(self, base_id: str, target_id: str) -> dict | None:
+        """Đối chiếu văn bản mới (target) với văn bản gốc/cũ (base) để rút ra các đoạn/điều khoản mới hoặc sửa đổi."""
+        m_base, m_targ = self.get_meta(base_id), self.get_meta(target_id)
+        c_base, c_targ = self.get_content(base_id), self.get_content(target_id)
+        if not m_base or not m_targ or not c_base or not c_targ:
+            return None
+
+        tok_re = re.compile(r"[a-z]{2,}|\d+(?:[.,]\d+)?")
+        num_re = re.compile(r"\d+(?:[.,]\d+)?")
+
+        def tok_pair(txt: str) -> tuple[set[str], set[str]]:
+            folded = _fold_vi(txt)
+            return set(tok_re.findall(folded)), set(num_re.findall(folded))
+
+        base_sets = [
+            tok_pair(" ".join(p.get("s") or []))
+            for p in (c_base.get("paragraphs") or [])
+            if p.get("k") != "fn"
+        ]
+        base_sets = [(bs, bn) for bs, bn in base_sets if len(bs) >= 4]
+
+        para_chap = {int(c.get("p") or 0): str(c.get("title") or "") for c in (c_targ.get("chapters") or [])}
+        cur_chap = "Đầu văn bản"
+        seg_idx = 0
+        same_cnt = 0
+        new_items: list[dict] = []
+        for pi, p in enumerate(c_targ.get("paragraphs") or []):
+            if pi in para_chap:
+                cur_chap = para_chap[pi]
+            segs = p.get("s") or []
+            p_start = seg_idx
+            seg_idx += len(segs)
+            if p.get("k") in ("fn", "h"):
+                continue
+            full_txt = " ".join(segs).strip()
+            if len(full_txt) < 35:
+                continue
+            ts, tn = tok_pair(full_txt)
+            if len(ts) < 5:
+                continue
+            best_overlap = 0.0
+            for bs, bn in base_sets:
+                inter = len(ts & bs)
+                if inter:
+                    ov = inter / max(1, len(ts | bs))
+                    if (tn or bn) and tn != bn and ov > 0.45:
+                        ov = 0.45
+                    if ov > best_overlap:
+                        best_overlap = ov
+                        if best_overlap >= 0.72:
+                            break
+            if best_overlap >= 0.68:
+                same_cnt += 1
+            else:
+                new_items.append({
+                    "seg": p_start,
+                    "chapter": cur_chap[:100],
+                    "text": full_txt[:300],
+                    "kind": "amended" if best_overlap >= 0.25 else "new",
+                    "novelty": round((1.0 - best_overlap) * 100),
+                })
+
+        spoken = [f"Đối chiếu điểm mới của {m_targ.get('title')} so với {m_base.get('title')}. Phát hiện {len(new_items)} đoạn có nội dung mới hoặc sửa đổi."]
+        for idx, it in enumerate(new_items[:10], 1):
+            spoken.append(f"Điểm mới {idx}, tại {it['chapter']}: {it['text']}")
+
+        return {
+            "base_title": m_base.get("title"),
+            "target_title": m_targ.get("title"),
+            "target_id": target_id,
+            "same_count": same_cnt,
+            "new_count": len(new_items),
+            "new_items": new_items[:60],
+            "spoken_text": " ".join(spoken),
+        }
 
     def delete(self, doc_id: str) -> bool:
         with self.lock:
