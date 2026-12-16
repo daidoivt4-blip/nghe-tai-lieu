@@ -456,29 +456,35 @@ const Offline = {
     const job = this.job = { id, voice, done: 0, total: segs.length, cancelled: false };
     try { navigator.storage?.persist?.(); } catch (_) { /* */ }
     toast('Bắt đầu tải về. Bạn vẫn có thể nghe trong lúc tải.');
-    let fails = 0;
+    let fails = 0, cursor = 0;
+    const workers = (voice || '').startsWith('vn:') ? 3 : 1;
     try {
-      for (let i = 0; i < segs.length && !job.cancelled; i++) {
-        if (await this.get(id, voice, i)) { job.done++; continue; }
-        let rec = null;
-        for (let a = 0; a < 4 && !rec && !job.cancelled; a++) {
-          try {
-            const res = await API.req('/api/tts', { json: { text: segs[i].t, voice, fallback: a >= 3 } });
-            rec = { blob: await res.blob(), words: parseWords(res) };
-          } catch (e) {
-            if (/đăng nhập/i.test(e.message)) throw e;
-            await sleep(1500 * (a + 1));
+      const worker = async () => {
+        while (!job.cancelled) {
+          const i = cursor++;
+          if (i >= segs.length) break;
+          if (await this.get(id, voice, i)) { job.done++; continue; }
+          let rec = null;
+          for (let a = 0; a < 4 && !rec && !job.cancelled; a++) {
+            try {
+              const res = await API.req('/api/tts', { json: { text: segs[i].t, voice, fallback: a >= 3 } });
+              rec = { blob: await res.blob(), words: parseWords(res) };
+            } catch (e) {
+              if (/đăng nhập/i.test(e.message)) throw e;
+              await sleep(1500 * (a + 1));
+            }
+          }
+          if (!rec) { if (++fails > 6) throw new Error('Dịch vụ giọng đọc đang bận'); continue; }
+          fails = 0;
+          await DB.putKey('audio', this.key(id, voice, i), rec);
+          job.done++;
+          if (job.done % 3 === 0 || job.done === job.total) {
+            meta.dl = { voice, done: job.done, total: job.total };
+            this.refreshLabels(meta);
           }
         }
-        if (!rec) { if (++fails > 5) throw new Error('Dịch vụ giọng đọc đang bận'); continue; }
-        fails = 0;
-        await DB.putKey('audio', this.key(id, voice, i), rec);
-        job.done++;
-        if (job.done % 3 === 0 || job.done === job.total) {
-          meta.dl = { voice, done: job.done, total: job.total };
-          this.refreshLabels(meta);
-        }
-      }
+      };
+      await Promise.all(Array.from({ length: workers }, () => worker()));
       meta.dl = { voice, done: job.done, total: job.total };
       const m2 = Object.assign((await DB.get('docs', id)) || meta, { dl: meta.dl });
       await DB.put('docs', m2);
@@ -691,7 +697,8 @@ const P = {
           const fallback = !S.preferMS || msDown || a >= 1;
           const res = await API.req('/api/tts', { json: { text: this.segs[i].t, voice: S.voice, fallback } });
           const engine = res.headers.get('X-Engine');
-          if (engine === 'google') this.msDownAt = Date.now();
+          const nonMs = engine === 'google' || (!S.voice.startsWith('vn:') && (engine === 'vieneu' || engine === 'vieneu-turbo'));
+          if (nonMs) this.msDownAt = Date.now();
           else if (engine === 'edge' || engine === 'azure') this.msDownAt = 0;
           if (engine === 'google' && !this._fbNotified) {
             this._fbNotified = true;
@@ -715,36 +722,57 @@ const P = {
     this.cache.set(k, entry);
     return entry.promise;
   },
-  async prefetch(i) {
+  prefetch(i) {
     // dọn bộ nhớ đệm xa vị trí hiện tại
     for (const [k, v] of this.cache) {
       const idx = +k.split('|')[1];
       if ((idx < i - 3 || idx > i + 90 || !k.startsWith(S.voice + '|')) && v.ready) this.cache.delete(k);
     }
-    if (this._pfRunning) return; // chỉ một luồng tải trước tại một thời điểm
-    this._pfRunning = true;
-    try {
-      // luôn quét từ this.cur hiện tại (nếu người dùng nhảy chương thì đổi hướng tải ngay)
-      while (this.playing && this.segs.length && !isDevice()) {
-        const isVn = (S.voice || '').startsWith('vn:');
-        const ahead = isVn ? 15 : 30;
-        const base = this.cur;
-        const lim = Math.min(this.segs.length - 1, base + ahead);
-        let next = -1;
-        for (let j = base + 1; j <= lim; j++) {
-          if (!this.cache.has(this.key(j))) { next = j; break; }
-        }
-        if (next < 0) break;
-        try {
-          const fast = !isVn && (Date.now() - (this.msDownAt || 0) < 5 * 60000);
-          if (fast && next + 1 <= lim && !this.cache.has(this.key(next + 1))) {
-            await Promise.all([this.fetchAudio(next), this.fetchAudio(next + 1)]);
-          } else {
-            await this.fetchAudio(next);
-          }
-        } catch (_) { break; }
+    if (!this.playing || !this.segs.length || isDevice()) return;
+    const isVn = (S.voice || '').startsWith('vn:');
+    const msDown = !isVn && (Date.now() - (this.msDownAt || 0) < 5 * 60000);
+    const maxWorkers = (isVn || msDown) ? 4 : 1;
+    // nếu người dùng vừa nhảy sang chương khác xa vị trí cũ -> mở thế hệ tải mới ngay lập tức
+    if (this._pfBase === undefined || i < this._pfBase || i > this._pfBase + 14) {
+      this._pfGen = (this._pfGen || 0) + 1;
+      this._pfGenActive = 0;
+    }
+    this._pfBase = i;
+    this._pfGen = this._pfGen || 1;
+    this._pfGenActive = this._pfGenActive || 0;
+    this._pfTotal = this._pfTotal || 0;
+    const myGen = this._pfGen;
+    const pickNext = () => {
+      const ahead = (isVn || msDown) ? 28 : 30;
+      const base = this.cur;
+      const lim = Math.min(this.segs.length - 1, base + ahead);
+      for (let j = base + 1; j <= lim; j++) {
+        if (!this.cache.has(this.key(j))) return j;
       }
-    } finally { this._pfRunning = false; }
+      return -1;
+    };
+    const pump = async () => {
+      this._pfGenActive++;
+      this._pfTotal++;
+      try {
+        while (this.playing && this.segs.length && !isDevice() && myGen === this._pfGen) {
+          const next = pickNext();
+          if (next < 0) break;
+          try {
+            await this.fetchAudio(next);
+          } catch (_) {
+            await sleep(1000);
+            break;
+          }
+        }
+      } finally {
+        if (myGen === this._pfGen) this._pfGenActive = Math.max(0, this._pfGenActive - 1);
+        this._pfTotal = Math.max(0, this._pfTotal - 1);
+      }
+    };
+    while (this._pfGenActive < maxWorkers && this._pfTotal < maxWorkers + 3 && pickNext() >= 0) {
+      pump();
+    }
   },
   /** Ghép ĐỒNG BỘ câu i và các câu kế tiếp đã tải sẵn thành 1 đoạn âm thanh dài (tối đa ~5 phút).
    *  Không dùng await -> gọi trực tiếp trong sự kiện ended để iPhone khoá màn hình không bao giờ ngắt. */
@@ -883,13 +911,16 @@ const P = {
     }
     UI.setLoading(true);
     try {
-      await this.fetchAudio(i);
-      // Nếu câu đầu là tiêu đề ngắn (< 8 giây), gom thêm vài câu ngắn kế tiếp để đoạn đầu đủ dài, không bị khựng
+      const p0 = this.fetchAudio(i);
+      this.prefetch(i); // phát lệnh tạo song song các câu i+1..i+4 ngay từ giây thứ 0
+      await p0;
+      // Gom sẵn tối thiểu 2 câu (hoặc ~14 giây nghe thực tế theo tốc độ hiện tại) để đoạn mở đầu đủ dài, không bao giờ khựng sau câu 1
       let dur = 0, j = i;
+      const minDur = 14 * Math.max(1, S.speed || 1);
       while (j < this.segs.length && j - i < 5) {
         const e = this.cache.get(this.key(j));
         if (e && e.ready) { dur += e.parsed.dur; j++; }
-        else if (dur < 8 && seekTo === null) {
+        else if (seekTo === null && ((j - i < 2 && dur < 22) || dur < minDur)) {
           try { const ne = await this.fetchAudio(j); dur += ne.parsed.dur; j++; } catch (_) { break; }
         } else break;
       }

@@ -116,14 +116,20 @@ async def health():
 
 @app.on_event("startup")
 async def _warm_vieneu() -> None:
-    # nạp sẵn mô hình VieNeu ở chế độ nền để lần nghe đầu không phải chờ lâu
-    if tts.VIENEU_ENABLED and os.environ.get("VIENEU_WARMUP", "1") == "1":
-        async def warm():
+    # kết nối sẵn cụm GPU/CPU VieNeu v3 Turbo (tức thì, 0 MB RAM); chỉ nạp sẵn mô hình nội bộ trên máy nhiều RAM
+    async def warm():
+        if tts.USE_REMOTE_CLUSTER:
+            try:
+                await tts._cluster.warm()
+            except Exception as e:  # noqa: BLE001
+                log.warning("Không kết nối được cụm VieNeu: %s", e)
+        if tts.VIENEU_ENABLED and os.environ.get("VIENEU_WARMUP", "1") == "1" and (not tts.LOW_MEM or not tts.USE_REMOTE_CLUSTER):
             try:
                 await asyncio.to_thread(tts._vieneu_sync, "Xin chào.", tts.VIENEU_PRESETS[0][0])
             except Exception as e:  # noqa: BLE001
-                log.warning("Không nạp được VieNeu: %s", e)
-        asyncio.create_task(warm())
+                log.warning("Không nạp được VieNeu nội bộ: %s", e)
+
+    asyncio.create_task(warm())
 
 
 # ----------------------------------------------------------------------------- jobs
@@ -380,7 +386,7 @@ async def export_mp3(body: ExportIn):
             results: dict[int, bytes] = {}
             next_write = 0
             done = 0
-            sem = asyncio.Semaphore(2)
+            sem = asyncio.Semaphore(4 if tts.USE_REMOTE_CLUSTER else 2)
 
             async def one(i: int):
                 nonlocal done

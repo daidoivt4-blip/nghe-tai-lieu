@@ -17,6 +17,7 @@ import os
 import random
 import threading
 import time
+import wave
 from collections import OrderedDict
 from xml.sax.saxutils import escape
 
@@ -89,10 +90,32 @@ VIENEU_TURBO_PRESETS = [
     ("Ngọc Trân", "Nữ · Trung · tự nhiên"),
 ]
 
-VIENEU_PRESETS = VIENEU_NANO_PRESETS if VIENEU_MODE == "v3nano" else VIENEU_TURBO_PRESETS
-_VIENEU_NAMES = {n for n, _ in VIENEU_PRESETS}
+# Danh sách 16 giọng đọc truyện / tự nhiên chuẩn VieNeu v3 Turbo (48 kHz) có nhiều máy chủ hỗ trợ song song
+VIENEU_CLUSTER_PRESETS = [
+    ("Mỹ Duyên", "Nữ · Bắc · đọc truyện truyền cảm"),
+    ("Anh Khôi", "Nam · Bắc · kể chuyện trầm ấm"),
+    ("Trúc Ly", "Nữ · Bắc · tự nhiên, nhẹ nhàng"),
+    ("Ngọc Linh", "Nữ · Bắc · kể chuyện sâu lắng"),
+    ("Đức Trí", "Nam · Bắc · đọc truyện rõ ràng"),
+    ("Ngọc Huyền", "Nữ · Bắc · tự nhiên, ấm áp"),
+    ("Minh Quân", "Nam · Bắc · tự nhiên"),
+    ("Thanh Bình", "Nam · Bắc · kể chuyện"),
+    ("Thiền Tâm Đức", "Nam · Bắc · kể chuyện"),
+    ("Quỳnh Anh", "Nữ · Bắc · đọc truyện"),
+    ("Mai Anh", "Nữ · Bắc · phong cách tin tức"),
+    ("Minh Đức", "Nam · Bắc · phong cách tin tức"),
+    ("Thái Sơn", "Nam · Nam · kể chuyện"),
+    ("Thùy Dung", "Nữ · Nam · phong cách tin tức"),
+    ("Quang Sơn", "Nam · Trung · tự nhiên"),
+    ("Ngọc Trân", "Nữ · Trung · tự nhiên"),
+]
+
+USE_REMOTE_CLUSTER = os.environ.get("VIENEU_CLUSTER", "1") != "0"
+VIENEU_LOCAL_PRESETS = VIENEU_NANO_PRESETS if VIENEU_MODE == "v3nano" else VIENEU_TURBO_PRESETS
+VIENEU_PRESETS = VIENEU_CLUSTER_PRESETS if USE_REMOTE_CLUSTER else VIENEU_LOCAL_PRESETS
+_VIENEU_LOCAL_NAMES = {n for n, _ in VIENEU_LOCAL_PRESETS}
 _VIENEU_FALLBACK_MAP = {
-    # Ánh xạ chéo khi người dùng đồng bộ cài đặt giữa máy tính (Turbo) và Cloud (Nano)
+    # Ánh xạ chéo khi người dùng đồng bộ cài đặt hoặc dự phòng giữa v3 Turbo và v3 Nano nội bộ
     "Thiện Minh": "Anh Khôi", "Thanh Bình": "Đức Trí", "Thiền Tâm Đức": "Anh Khôi",
     "Hải Đăng": "Minh Quân", "Minh Đức": "Hữu Quân", "Phạm Tuyên": "Mạnh Dũng",
     "Xuân Vĩnh": "Minh Quân", "Quốc Tuấn": "Mạnh Dũng", "Thái Sơn": "Adam", "Quang Sơn": "Minh Quân",
@@ -100,7 +123,7 @@ _VIENEU_FALLBACK_MAP = {
     "Đoan Trang": "Trúc Ly", "Thùy Dung": "Ái Hân", "Ngọc Trân": "Trúc Ly",
     "Anh Khôi": "Thiện Minh", "Mỹ Duyên": "Quỳnh Anh", "Đức Trí": "Thanh Bình",
     "Minh Quân": "Hải Đăng", "Mạnh Dũng": "Phạm Tuyên", "Xuân Tiên": "Mai Anh",
-    "Hữu Quân": "Minh Đức", "Ái Hân": "Thùy Dung",
+    "Hữu Quân": "Minh Đức", "Ái Hân": "Thùy Dung", "Adam": "Thái Sơn",
 }
 
 MS_VOICES = [
@@ -111,7 +134,7 @@ MS_VOICES = [
     {"id": "en-GB-SoniaNeural", "name": "Sonia (nữ, Anh-Anh)", "lang": "en", "group": "en"},
 ]
 
-if VIENEU_ENABLED:
+if VIENEU_ENABLED or USE_REMOTE_CLUSTER:
     VOICES = [
         {
             "id": f"vn:{n}",
@@ -137,7 +160,7 @@ _sem = asyncio.Semaphore(2)
 
 
 class _LRU:
-    def __init__(self, max_bytes: int = (24 if LOW_MEM else 150) * 1024 * 1024):
+    def __init__(self, max_bytes: int = (36 if LOW_MEM else 150) * 1024 * 1024):
         self.data: OrderedDict[str, tuple[bytes, list]] = OrderedDict()
         self.size = 0
         self.max = max_bytes
@@ -160,8 +183,9 @@ class _LRU:
 
 _cache = _LRU()
 _stats = {
-    "vieneu_ok": 0, "vieneu_fail": 0, "edge_ok": 0, "edge_fail": 0,
-    "azure_ok": 0, "azure_fail": 0, "google": 0, "last_error": "", "last_error_at": 0.0,
+    "cluster_ok": 0, "cluster_fail": 0, "vieneu_ok": 0, "vieneu_fail": 0,
+    "edge_ok": 0, "edge_fail": 0, "azure_ok": 0, "azure_fail": 0,
+    "google": 0, "last_error": "", "last_error_at": 0.0,
 }
 
 
@@ -398,9 +422,12 @@ def release_memory() -> None:
 
 
 def _resolve_vieneu_voice(name: str) -> str:
-    if name in _VIENEU_NAMES:
+    if name in _VIENEU_LOCAL_NAMES:
         return name
-    return _VIENEU_FALLBACK_MAP.get(name, VIENEU_PRESETS[0][0])
+    alt = _VIENEU_FALLBACK_MAP.get(name)
+    if alt in _VIENEU_LOCAL_NAMES:
+        return alt
+    return VIENEU_LOCAL_PRESETS[0][0]
 
 
 def _to_mp3(wav, sr: int) -> bytes:
@@ -408,7 +435,9 @@ def _to_mp3(wav, sr: int) -> bytes:
     import numpy as np
 
     wav = np.asarray(wav, dtype=np.float32).reshape(-1)
-    if sr != 24000:
+    if sr == 48000:
+        wav = (0.5 * wav[1:-1:2] + 0.25 * (wav[0:-2:2] + wav[2::2])) if wav.size >= 4 else wav[::2]
+    elif sr != 24000:
         import soxr
 
         wav = soxr.resample(wav, sr, 24000)
@@ -448,18 +477,270 @@ def _vieneu_sync(text: str, voice_name: str, speed: float = 1.0) -> bytes:
     return _to_mp3(wav, sr)
 
 
+def _wav_bytes_to_mp3(raw: bytes) -> bytes:
+    import numpy as np
+
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+    if sw == 2:
+        arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    if ch > 1:
+        arr = arr.reshape(-1, ch).mean(axis=1)
+    return _to_mp3(arr, sr)
+
+
+# ----------------------------------------------------------------------------- Cụm 14 máy chủ VieNeu v3 Turbo (48 kHz) song song
+# Tầng 1 (unlimited=True): các máy chủ 8-vCPU / 2-vCPU chạy ONNX trực tiếp, KHÔNG giới hạn quota ZeroGPU theo IP (2.2s - 6s/câu)
+# Tầng 2 (unlimited=False): các máy chủ ZeroGPU A10G tăng tốc bổ sung khi nhiều luồng chạy đồng thời
+REMOTE_VIENEU_NODES = [
+    ("https://maiquocthinh-vieneu-tts.hf.space", "openai", True, 2.4),
+    ("https://maiquocthinh-vieneu-tts-2.hf.space", "openai", True, 2.6),
+    ("https://tung3726-vieneu-tts.hf.space", "gradio_tts", True, 2.9),
+    ("https://nam194-vieneu-tts-v3-turbo.hf.space", "gradio", True, 3.8),
+    ("https://bunny1203-vieneu-tts-v3-turbo-2.hf.space", "gradio", False, 4.4),
+    ("https://tuananh20015-vieneu-tts-v3-turbo.hf.space", "gradio", True, 8.5),
+    ("https://doremon102-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.2),
+    ("https://trangmin11101996-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.3),
+    ("https://thienan2146-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.4),
+    ("https://xtieps-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.5),
+    ("https://pnnbao-ump-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.6),
+    ("https://kabinz-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.7),
+    ("https://ngtthuy07-vieneu-tts-v3-turbo.hf.space", "gradio", False, 5.8),
+    ("https://tinhthien115-vieneu-tts-api.hf.space", "gradio", True, 16.0),
+]
+
+# Chỉ gộp đúng bí danh 1:1 của cùng 1 giọng (cùng vector giọng nói trong v3 Turbo) để không đổi người đọc giữa chừng
+_EXACT_VOICE_ALIASES: dict[str, tuple[str, ...]] = {
+    "Anh Khôi": ("Anh Khôi", "Thiện Minh"),
+    "Thiện Minh": ("Thiện Minh", "Anh Khôi"),
+    "Minh Quân": ("Minh Quân", "Hải Đăng", "Minh Quân Pro"),
+    "Hải Đăng": ("Hải Đăng", "Minh Quân", "Minh Quân Pro"),
+}
+
+
+class _RemoteVieNeuCluster:
+    def __init__(self, specs: list[tuple[str, str, bool, float]]):
+        self.nodes = [
+            {
+                "url": u, "kind": kind, "unlimited": unlim, "ready": False,
+                "defaults": None, "voices": set(), "inflight": 0, "avg_s": avg,
+                "down_until": 0.0, "ok": 0, "fail": 0,
+            }
+            for u, kind, unlim, avg in specs
+        ]
+        self._sess: aiohttp.ClientSession | None = None
+        self._init_lock = asyncio.Lock()
+        self._warmed = False
+
+    def _session(self) -> aiohttp.ClientSession:
+        if self._sess is None or self._sess.closed:
+            self._sess = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=22, connect=6))
+        return self._sess
+
+    async def _probe_one(self, node: dict) -> None:
+        import json
+
+        sess = self._session()
+        u = node["url"]
+        try:
+            if node["kind"] == "openai":
+                async with sess.get(u + "/v1/voices", timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status != 200:
+                        node["down_until"] = time.time() + 120
+                        return
+                    data = json.loads(await r.text())
+                node["voices"] = {v["id"] for v in data.get("voices", []) if isinstance(v, dict) and v.get("id")}
+                node["ready"] = bool(node["voices"])
+                return
+
+            if node["kind"] == "gradio_tts":
+                async with sess.post(u + "/gradio_api/call/voices", json={"data": []}, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status != 200:
+                        node["down_until"] = time.time() + 120
+                        return
+                    eid = (await r.json())["event_id"]
+                async with sess.get(f"{u}/gradio_api/call/voices/{eid}", timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    sse = await r.text()
+                for line in sse.splitlines():
+                    if line.startswith("data: ") and line != "data: null":
+                        arr = json.loads(line[6:])[0]
+                        node["voices"] = {v["id"] for v in arr if isinstance(v, dict) and v.get("id")}
+                        break
+                node["ready"] = bool(node["voices"])
+                return
+
+            async with sess.get(u + "/gradio_api/info", timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status != 200:
+                    node["down_until"] = time.time() + 180
+                    return
+                info = json.loads(await r.text())
+            ep = info.get("named_endpoints", {}).get("/synthesize")
+            if not ep:
+                node["down_until"] = time.time() + 600
+                return
+            params = ep.get("parameters", [])
+            node["defaults"] = [p.get("parameter_default") for p in params]
+            enums = params[1].get("type", {}).get("enum") or []
+            node["voices"] = set(enums)
+            node["ready"] = bool(node["voices"])
+        except Exception:  # noqa: BLE001
+            node["down_until"] = time.time() + 120
+
+    async def warm(self) -> None:
+        if self._warmed:
+            return
+        async with self._init_lock:
+            if self._warmed:
+                return
+            await asyncio.gather(*(self._probe_one(n) for n in self.nodes), return_exceptions=True)
+            ready_cnt = sum(1 for n in self.nodes if n["ready"])
+            if ready_cnt > 0:
+                self._warmed = True
+            log.info("Đã kết nối cụm VieNeu v3 Turbo: %d/%d nút sẵn sàng", ready_cnt, len(self.nodes))
+
+    def _match_voice(self, node: dict, voice_name: str) -> str | None:
+        for cand in _EXACT_VOICE_ALIASES.get(voice_name, (voice_name,)):
+            if cand in node["voices"]:
+                return cand
+        return None
+
+    async def _call_node(self, node: dict, text: str, matched_voice: str) -> bytes:
+        import json
+
+        t0 = time.time()
+        node["inflight"] += 1
+        concur = node["inflight"]
+        try:
+            sess = self._session()
+            u = node["url"]
+            if node["kind"] == "openai":
+                payload = {"input": text, "voice": matched_voice, "response_format": "wav"}
+                async with sess.post(u + "/v1/audio/speech", json=payload) as r:
+                    if r.status != 200:
+                        raise TTSError(f"HTTP {r.status}")
+                    raw = await r.read()
+            else:
+                ep = "/tts" if node["kind"] == "gradio_tts" else "/synthesize"
+                if node["kind"] == "gradio_tts":
+                    data = [text, matched_voice]
+                else:
+                    data = list(node["defaults"])
+                    data[0] = text
+                    data[1] = matched_voice
+                async with sess.post(f"{u}/gradio_api/call{ep}", json={"data": data}) as r:
+                    if r.status != 200:
+                        raise TTSError(f"HTTP {r.status}")
+                    eid = (await r.json())["event_id"]
+                async with sess.get(f"{u}/gradio_api/call{ep}/{eid}") as r:
+                    if r.status != 200:
+                        raise TTSError(f"SSE HTTP {r.status}")
+                    sse = await r.text()
+                if "event: error" in sse:
+                    raise TTSError("Node quota/error")
+                audio_url = None
+                for line in sse.splitlines():
+                    if line.startswith("data: ") and line != "data: null":
+                        arr = json.loads(line[6:])
+                        if isinstance(arr, list) and arr and isinstance(arr[0], dict) and arr[0].get("url"):
+                            audio_url = arr[0]["url"]
+                            break
+                if not audio_url:
+                    raise TTSError("No audio URL")
+                async with sess.get(audio_url) as ar:
+                    if ar.status != 200:
+                        raise TTSError(f"Audio HTTP {ar.status}")
+                    raw = await ar.read()
+            if len(raw) < 200:
+                raise TTSError("Audio too short")
+            dt = (time.time() - t0) / max(1.0, 0.5 + 0.5 * concur)
+            node["avg_s"] = 0.65 * node["avg_s"] + 0.35 * dt
+            node["ok"] += 1
+            return await asyncio.to_thread(_wav_bytes_to_mp3, raw)
+        except Exception as exc:
+            node["fail"] += 1
+            until = time.time() + (35 if node["unlimited"] else 600)
+            node["down_until"] = until
+            # Quota ZeroGPU của Hugging Face tính chung theo IP cho mọi nút ZeroGPU -> tạm ngưng đồng loạt 10 phút để chuyển thẳng sang cụm 8-vCPU không giới hạn
+            if not node["unlimited"] and "quota" in str(exc).lower():
+                for peer in self.nodes:
+                    if not peer["unlimited"]:
+                        peer["down_until"] = max(peer["down_until"], until)
+            raise
+        finally:
+            node["inflight"] = max(0, node["inflight"] - 1)
+
+    async def synthesize(self, text: str, voice_name: str) -> bytes:
+        await self.warm()
+        now = time.time()
+        # Tự động thăm dò lại ở chế độ nền các nút chưa sẵn sàng đã hết thời gian chờ
+        for n in self.nodes:
+            if not n["ready"] and now >= n["down_until"]:
+                n["down_until"] = now + 90
+                asyncio.create_task(self._probe_one(n))
+        tried: set[str] = set()
+        last_err: Exception | None = None
+        for _ in range(5):
+            candidates = []
+            for n in self.nodes:
+                if not n["ready"] or n["url"] in tried or now < n["down_until"]:
+                    continue
+                mv = self._match_voice(n, voice_name)
+                if mv:
+                    weight = 2.8 if n["unlimited"] else 7.5
+                    score = n["inflight"] * weight + n["avg_s"]
+                    candidates.append((score, n, mv))
+            if not candidates:
+                for n in self.nodes:
+                    if n["ready"] and n["url"] not in tried and n["unlimited"]:
+                        mv = self._match_voice(n, voice_name)
+                        if mv:
+                            candidates.append((n["fail"] * 5.0 + n["avg_s"], n, mv))
+            if not candidates:
+                break
+            candidates.sort(key=lambda x: x[0])
+            _, best, mv = candidates[0]
+            tried.add(best["url"])
+            try:
+                return await self._call_node(best, text, mv)
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                log.warning("Nút %s lỗi (%s), tự chuyển sang nút kế tiếp", best["url"], e)
+                now = time.time()
+        raise TTSError(f"Cụm VieNeu bận: {last_err}")
+
+    def status(self) -> dict:
+        now = time.time()
+        return {
+            "nodes_total": len(self.nodes),
+            "nodes_ready": sum(1 for n in self.nodes if n["ready"] and now >= n["down_until"]),
+            "nodes_unlimited": sum(1 for n in self.nodes if n["ready"] and n["unlimited"] and now >= n["down_until"]),
+            "inflight": sum(n["inflight"] for n in self.nodes),
+        }
+
+
+_cluster = _RemoteVieNeuCluster(REMOTE_VIENEU_NODES)
+_inflight_tts: dict[str, asyncio.Future] = {}
+
+
 def vieneu_status() -> dict:
-    return dict(_vieneu_info, enabled=VIENEU_ENABLED, low_mem=LOW_MEM)
+    return dict(_vieneu_info, enabled=VIENEU_ENABLED, low_mem=LOW_MEM, cluster=_cluster.status())
 
 
 def available_voices() -> list[dict]:
-    if _vieneu_info.get("broken"):
+    if not USE_REMOTE_CLUSTER and (not VIENEU_ENABLED or _vieneu_info.get("broken")):
         return [v for v in VOICES if v.get("group") != "vieneu"]
     return VOICES
 
 
 def default_voice() -> str:
-    if VIENEU_ENABLED and not _vieneu_info.get("broken"):
+    if USE_REMOTE_CLUSTER or (VIENEU_ENABLED and not _vieneu_info.get("broken")):
         return f"vn:{VIENEU_PRESETS[0][0]}"
     return "vi-VN-HoaiMyNeural"
 
@@ -498,21 +779,62 @@ async def synthesize(
     hit = _cache.get(key)
     if hit:
         return hit[0], "cache", hit[1]
+    pending = _inflight_tts.get(key)
+    if pending is not None:
+        return await asyncio.shield(pending)
 
-    # 1) Giọng VieNeu chạy trực tiếp trên máy chủ
-    if voice.startswith("vn:") and VIENEU_ENABLED and not _vieneu_info.get("broken"):
-        try:
-            data = await asyncio.to_thread(_vieneu_sync, text, voice[3:], _rate_to_speed(rate))
-            _cache.put(key, (data, []))
-            _stats["vieneu_ok"] += 1
-            return data, "vieneu", []
-        except Exception as e:  # noqa: BLE001
-            _stats["vieneu_fail"] += 1
-            _note_error(e)
-            log.exception("VieNeu lỗi")
-            if not allow_fallback:
-                raise TTSError(f"Giọng VieNeu lỗi: {e}") from e
-            voice = "vi-VN-HoaiMyNeural"
+    fut: asyncio.Future = asyncio.get_running_loop().create_future()
+    _inflight_tts[key] = fut
+    try:
+        res = await _synthesize_inner(key, text, voice, rate, pitch, allow_fallback, attempts)
+        fut.set_result(res)
+        return res
+    except BaseException as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        _inflight_tts.pop(key, None)
+
+
+async def _synthesize_inner(
+    key: str,
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    allow_fallback: bool,
+    attempts: int,
+) -> tuple[bytes, str, list]:
+
+    # 1) Giọng VieNeu: ưu tiên cụm 11 máy chủ GPU/2-CPU v3 Turbo song song (nhanh gấp ~8 lần, 48 kHz),
+    #    tự động dự phòng sang mô hình VieNeu cài sẵn ngay trên máy chủ nếu cụm bận.
+    if voice.startswith("vn:"):
+        vname = voice[3:]
+        if USE_REMOTE_CLUSTER:
+            try:
+                data = await _cluster.synthesize(text, vname)
+                _cache.put(key, (data, []))
+                _stats["cluster_ok"] += 1
+                return data, "vieneu-turbo", []
+            except Exception as e:  # noqa: BLE001
+                _stats["cluster_fail"] += 1
+                log.warning("Cụm VieNeu không xử lý được (%s), chuyển sang VieNeu nội bộ", e)
+        if VIENEU_ENABLED and not _vieneu_info.get("broken"):
+            try:
+                data = await asyncio.to_thread(_vieneu_sync, text, vname, _rate_to_speed(rate))
+                _cache.put(key, (data, []))
+                _stats["vieneu_ok"] += 1
+                return data, "vieneu", []
+            except Exception as e:  # noqa: BLE001
+                _stats["vieneu_fail"] += 1
+                _note_error(e)
+                log.exception("VieNeu nội bộ lỗi")
+                if not allow_fallback:
+                    raise TTSError(f"Giọng VieNeu lỗi: {e}") from e
+        elif not allow_fallback:
+            raise TTSError("Giọng VieNeu hiện đang bận")
+        voice = "vi-VN-HoaiMyNeural"
 
     last_exc: Exception | None = None
     async with _sem:
@@ -556,15 +878,24 @@ async def synthesize(
 
     # 4) Khi Microsoft bị chặn trên Cloud: nếu là tiếng Việt và có VieNeu thì dùng VieNeu đúng giới tính
     #    (Hoài My -> nữ Mỹ Duyên, Nam Minh -> nam Anh Khôi) thay vì rơi về giọng Google máy móc!
-    if allow_fallback and voice.startswith("vi-") and VIENEU_ENABLED and not _vieneu_info.get("broken"):
+    if allow_fallback and voice.startswith("vi-"):
         vn_alt = "Anh Khôi" if "NamMinh" in voice else "Mỹ Duyên"
-        try:
-            data = await asyncio.to_thread(_vieneu_sync, text, vn_alt, _rate_to_speed(rate))
-            _cache.put(key, (data, []))
-            _stats["vieneu_ok"] += 1
-            return data, "vieneu", []
-        except Exception as e:  # noqa: BLE001
-            log.warning("VieNeu dự phòng lỗi: %s", e)
+        if USE_REMOTE_CLUSTER:
+            try:
+                data = await _cluster.synthesize(text, vn_alt)
+                _cache.put(key, (data, []))
+                _stats["cluster_ok"] += 1
+                return data, "vieneu-turbo", []
+            except Exception:  # noqa: BLE001
+                pass
+        if VIENEU_ENABLED and not _vieneu_info.get("broken"):
+            try:
+                data = await asyncio.to_thread(_vieneu_sync, text, vn_alt, _rate_to_speed(rate))
+                _cache.put(key, (data, []))
+                _stats["vieneu_ok"] += 1
+                return data, "vieneu", []
+            except Exception as e:  # noqa: BLE001
+                log.warning("VieNeu dự phòng lỗi: %s", e)
 
     # 5) Google Translate TTS (dự phòng cuối cùng)
     if allow_fallback:
