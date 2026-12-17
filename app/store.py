@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -54,7 +56,7 @@ class _GitHubBackend:
 
     @staticmethod
     def remote_path(local: str) -> str:
-        return local + ".gz" if local.startswith("docs/") else local
+        return local + ".gz" if (local.startswith("docs/") or "/docs/" in local) else local
 
     def _sha(self, rpath: str) -> str | None:
         if rpath in self.shas:
@@ -169,19 +171,49 @@ def _clean_bookmarks(raw) -> list[dict]:
 
 
 class Store:
-    def __init__(self) -> None:
+    def __init__(self, rel_prefix: str = "", parent: Store | None = None) -> None:
+        self.rel_prefix = rel_prefix  # "" cho chủ sở hữu, "spaces/u_xxx/" cho tài khoản độc lập của người khác
+        self.parent = parent
+        self.base_dir = (DATA_DIR / rel_prefix.rstrip("/")) if rel_prefix else DATA_DIR
         self.lock = threading.RLock()
-        self.docs_dir = DATA_DIR / "docs"
-        self.lib_path = DATA_DIR / "library.json"
-        self.settings_path = DATA_DIR / "settings.json"
+        self.docs_dir = self.base_dir / "docs"
+        self.lib_path = self.base_dir / "library.json"
+        self.settings_path = self.base_dir / "settings.json"
+        self.spaces_index_path = DATA_DIR / "spaces_index.json"
         self.library: dict[str, dict] = {}
         self.settings: dict = {"custom_abbr": {}}
+        self.spaces_index: dict[str, dict] = {}
+        self.spaces: dict[str, Store] = {}
         self.dirty_files: set[str] = set()     # đường dẫn tương đối cần đẩy lên kho từ xa
         self.deleted_files: set[str] = set()
         self.urgent = False
         self.last_push = 0.0
         self.remote_ok = False
         self.gh: _GitHubBackend | None = None
+
+    @property
+    def _root(self) -> Store:
+        return self.parent or self
+
+    def _rpath(self, sub: str) -> str:
+        return f"{self.rel_prefix}{sub}"
+
+    def _queue_dirty(self, sub: str, urgent: bool = False) -> None:
+        r = self._root
+        rp = self._rpath(sub)
+        with r.lock:
+            r.dirty_files.add(rp)
+            r.deleted_files.discard(rp)
+            if urgent:
+                r.urgent = True
+
+    def _queue_deleted(self, sub: str) -> None:
+        r = self._root
+        rp = self._rpath(sub)
+        with r.lock:
+            r.deleted_files.add(rp)
+            r.dirty_files.discard(rp)
+            r.urgent = True
 
     # ------------------------------------------------------------------ khởi động
     def init(self) -> None:
@@ -191,10 +223,11 @@ class Store:
         if GH_TOKEN and GH_REPO:
             gh = _GitHubBackend(GH_TOKEN, GH_REPO)
             try:
-                with ThreadPoolExecutor(max_workers=2) as ex:
+                with ThreadPoolExecutor(max_workers=3) as ex:
                     f_lib = ex.submit(gh.download, "library.json", self.lib_path)
                     f_set = ex.submit(gh.download, "settings.json", self.settings_path)
-                    ok_lib, ok_set = f_lib.result(), f_set.result()
+                    f_spc = ex.submit(gh.download, "spaces_index.json", self.spaces_index_path)
+                    ok_lib, ok_set, _ = f_lib.result(), f_set.result(), f_spc.result()
                 if ok_lib or ok_set:
                     self.gh, self.remote_ok = gh, True
                     log.info("Đã kết nối kho GitHub %s", GH_REPO)
@@ -218,6 +251,16 @@ class Store:
                 log.info("Đã tải thư viện từ Dataset %s", HF_DATASET)
             except Exception as e:  # noqa: BLE001
                 log.error("Không kết nối được Dataset %s: %s", HF_DATASET, e)
+        self._load_disk_files()
+        if self.spaces_index_path.exists():
+            try:
+                self.spaces_index = json.loads(self.spaces_index_path.read_text("utf-8")) or {}
+            except Exception as e:  # noqa: BLE001
+                log.error("spaces_index.json lỗi: %s", e)
+        speechnorm.set_custom_abbr(self.settings.get("custom_abbr") or {})
+        log.info("Thư viện: %d tài liệu (%s)", len(self.library), DATA_DIR)
+
+    def _load_disk_files(self) -> None:
         if self.lib_path.exists():
             try:
                 data = json.loads(self.lib_path.read_text("utf-8"))
@@ -225,7 +268,6 @@ class Store:
                     if "id" not in d:
                         continue
                     if not d.get("cat") or not d.get("sub"):
-                        # Biên mục tức thì trên metadata trong RAM (<0,1ms), KHÔNG tải các file .json.gz lớn khi khởi động
                         d = catalog.catalog_document(d, content=None, auto_retitle=False)
                     d["fav"] = bool(d.get("fav", False))
                     d["bookmarks"] = _clean_bookmarks(d.get("bookmarks"))
@@ -237,19 +279,98 @@ class Store:
                 self.settings = json.loads(self.settings_path.read_text("utf-8")) or {}
             except Exception as e:  # noqa: BLE001
                 log.error("settings.json lỗi: %s", e)
-        speechnorm.set_custom_abbr(self.settings.get("custom_abbr") or {})
-        log.info("Thư viện: %d tài liệu (%s)", len(self.library), DATA_DIR)
+
+    def init_subspace(self) -> None:
+        """Khởi tạo không gian lưu trữ riêng hoàn toàn cho 1 người dùng độc lập."""
+        self.docs_dir.mkdir(parents=True, exist_ok=True)
+        gh = self._root.gh
+        if gh and not self.lib_path.exists():
+            try:
+                gh.download(self._rpath("library.json"), self.lib_path)
+                gh.download(self._rpath("settings.json"), self.settings_path)
+            except Exception:  # noqa: BLE001
+                pass
+        self._load_disk_files()
+
+    # ------------------------------------------------------------------ quản lý tài khoản riêng của người dùng khác
+    @staticmethod
+    def _norm_username(username: str) -> str:
+        return re.sub(r"[^a-z0-9_.-]+", "", _fold_vi(username or "").strip())[:32]
+
+    def _write_spaces_index(self) -> None:
+        tmp = self.spaces_index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.spaces_index, ensure_ascii=False), "utf-8")
+        tmp.replace(self.spaces_index_path)
+        self._queue_dirty("spaces_index.json", urgent=True)
+
+    def register_space(self, username: str, password: str) -> dict:
+        key = self._norm_username(username)
+        if len(key) < 3:
+            raise ValueError("Tên tài khoản cần có ít nhất 3 chữ cái hoặc chữ số")
+        if len(password or "") < 4:
+            raise ValueError("Mật khẩu cần có ít nhất 4 ký tự")
+        with self.lock:
+            if key in self.spaces_index:
+                raise ValueError("Tên tài khoản này đã có người dùng, hãy chọn tên khác")
+            uid = "u_" + hashlib.sha256(f"{key}:{os.urandom(8).hex()}".encode()).hexdigest()[:14]
+            salt = os.urandom(12).hex()
+            pw_hash = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 60_000).hex()
+            rec = {
+                "uid": uid,
+                "key": key,
+                "name": (username or "").strip()[:40] or key,
+                "salt": salt,
+                "hash": pw_hash,
+                "created": int(time.time() * 1000),
+            }
+            self.spaces_index[key] = rec
+            self._write_spaces_index()
+        self.get_space(uid)
+        return rec
+
+    def authenticate_space(self, username: str, password: str) -> dict | None:
+        key = self._norm_username(username)
+        with self.lock:
+            rec = self.spaces_index.get(key)
+        if not rec or not password:
+            return None
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode(), rec["salt"].encode(), 60_000).hex()
+        return rec if hmac.compare_digest(calc, rec["hash"]) else None
+
+    def space_by_uid(self, uid: str) -> dict | None:
+        with self.lock:
+            for rec in self.spaces_index.values():
+                if rec.get("uid") == uid:
+                    return rec
+        return None
+
+    def get_space(self, uid: str) -> Store:
+        safe_uid = _safe(uid)
+        with self.lock:
+            sp = self.spaces.get(safe_uid)
+            if sp is not None:
+                return sp
+        sp = Store(rel_prefix=f"spaces/{safe_uid}/", parent=self)
+        sp.init_subspace()
+        with self.lock:
+            existing = self.spaces.get(safe_uid)
+            if existing is not None:
+                return existing
+            self.spaces[safe_uid] = sp
+            return sp
 
     @property
     def persistent(self) -> bool:
-        return self.remote_ok or not (os.environ.get("SPACE_ID") or os.environ.get("RENDER"))
+        r = self._root
+        return r.remote_ok or not (os.environ.get("SPACE_ID") or os.environ.get("RENDER"))
 
     # ------------------------------------------------------------------ đọc/ghi
     def _write_library(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.lib_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"docs": list(self.library.values())}, ensure_ascii=False), "utf-8")
         tmp.replace(self.lib_path)
-        self.dirty_files.add("library.json")
+        self._queue_dirty("library.json")
 
     def list(self) -> list[dict]:
         with self.lock:
@@ -260,9 +381,10 @@ class Store:
 
     def get_content(self, doc_id: str) -> dict | None:
         p = self.docs_dir / f"{_safe(doc_id)}.json"
-        if not p.exists() and self.gh and doc_id in self.library:
+        gh = self._root.gh
+        if not p.exists() and gh and doc_id in self.library:
             try:
-                self.gh.download(f"docs/{p.name}", p)  # tải lại từ kho GitHub khi máy chủ vừa khởi động
+                gh.download(self._rpath(f"docs/{p.name}"), p)
             except Exception as e:  # noqa: BLE001
                 log.warning("Tải tài liệu từ GitHub lỗi: %s", e)
         if not p.exists():
@@ -286,13 +408,12 @@ class Store:
         meta["vol"] = int(meta.get("vol") or 0)
         meta["bookmarks"] = _clean_bookmarks(meta.get("bookmarks"))
         with self.lock:
+            self.docs_dir.mkdir(parents=True, exist_ok=True)
             p = self.docs_dir / f"{_safe(meta['id'])}.json"
             p.write_text(json.dumps(content, ensure_ascii=False, separators=(",", ":")), "utf-8")
             self.library[meta["id"]] = meta
             self._write_library()
-            self.dirty_files.add(f"docs/{p.name}")
-            self.deleted_files.discard(f"docs/{p.name}")
-            self.urgent = True
+            self._queue_dirty(f"docs/{p.name}", urgent=True)
         return meta
 
     def update(self, doc_id: str, fields: dict) -> dict | None:
@@ -371,7 +492,7 @@ class Store:
                     if did_repair and new_content:
                         p = self.docs_dir / f"{_safe(doc_id)}.json"
                         p.write_text(json.dumps(new_content, ensure_ascii=False, separators=(",", ":")), "utf-8")
-                        self.dirty_files.add(f"docs/{p.name}")
+                        self._queue_dirty(f"docs/{p.name}")
                     self.library[doc_id] = new_meta
 
         # Phát hiện bản tải trùng (cùng tên chuẩn + định dạng + độ dài chênh < 3%)
@@ -423,7 +544,7 @@ class Store:
         with self.lock:
             if repaired_cnt or catalog_cnt or merged_dups:
                 self._write_library()
-                self.urgent = True
+                self._root.urgent = True
 
         return {
             "total": len(self.library),
@@ -435,21 +556,27 @@ class Store:
         }
 
     def get_pronounce(self) -> dict[str, str]:
+        if self.parent is not None:
+            return dict(self.settings.get("custom_abbr") or {})
         return speechnorm.get_custom_abbr()
 
     def set_pronounce(self, mapping: dict[str, str]) -> dict[str, str]:
         with self.lock:
-            cleaned = speechnorm.set_custom_abbr(mapping)
+            if self.parent is not None:
+                cleaned = {str(k).strip()[:40]: str(v).strip()[:120] for k, v in (mapping or {}).items() if str(k).strip() and str(v).strip()}
+            else:
+                cleaned = speechnorm.set_custom_abbr(mapping)
             self.settings["custom_abbr"] = cleaned
             self._write_settings()
-            self.urgent = True
+            self._root.urgent = True
             return cleaned
 
     def _write_settings(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.settings_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.settings, ensure_ascii=False), "utf-8")
         tmp.replace(self.settings_path)
-        self.dirty_files.add("settings.json")
+        self._queue_dirty("settings.json")
 
     def get_stats(self) -> dict:
         with self.lock:
@@ -682,9 +809,7 @@ class Store:
             except OSError:
                 pass
             self._write_library()
-            self.deleted_files.add(f"docs/{p.name}")
-            self.dirty_files.discard(f"docs/{p.name}")
-            self.urgent = True
+            self._queue_deleted(f"docs/{p.name}")
             return True
 
     # ------------------------------------------------------------------ sao lưu lên HF
@@ -700,7 +825,7 @@ class Store:
         try:
             if self.gh:
                 # tài liệu trước, danh mục thư viện sau cùng
-                for f in sorted(add, key=lambda x: x == "library.json"):
+                for f in sorted(add, key=lambda x: x.endswith("library.json")):
                     self.gh.upload(f, DATA_DIR / f)
                 for f in dele:
                     self.gh.delete(f)

@@ -1,5 +1,5 @@
 // Service worker: mở ứng dụng tức thì (~0,02s) từ bộ đệm trên điện thoại; CHẶN HẲN màn hình chờ "WELCOME TO RENDER / APPLICATION LOADING" khi máy chủ đang thức dậy.
-const CACHE = 'nghe-tai-lieu-v12';
+const CACHE = 'nghe-tai-lieu-v13';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

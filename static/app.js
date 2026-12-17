@@ -108,6 +108,9 @@ applyTheme();
 let CONFIG = { voices: [], password_required: false, default_voice: 'vi-VN-HoaiMyNeural' };
 const API = {
   token: localStorage.getItem('nt_token') || '',
+  uid: localStorage.getItem('nt_uid') || 'owner',
+  role: localStorage.getItem('nt_role') || 'owner',
+  userName: localStorage.getItem('nt_uname') || '',
   _lastWarm: Date.now(),
   _wakePromise: null,
   _wakeNotified: 0,
@@ -192,19 +195,30 @@ async function pollJob(id, onProgress) {
   }
 }
 
-/* ------------------------------------------------------------- IndexedDB */
+/* ------------------------------------------------------------- IndexedDB (cách ly kho dữ liệu theo từng người dùng) */
 const DB = {
   db: null,
-  open() {
+  name: '',
+  close() {
+    if (this.db) {
+      try { this.db.close(); } catch (_) { /* */ }
+      this.db = null;
+      this.name = '';
+    }
+  },
+  open(uid = API.uid) {
+    const dbName = (!uid || uid === 'owner') ? 'nghe-tai-lieu' : ('nghe-tai-lieu-' + uid);
+    if (this.db && this.name === dbName) return Promise.resolve();
+    this.close();
     return new Promise((res, rej) => {
-      const r = indexedDB.open('nghe-tai-lieu', 2);
+      const r = indexedDB.open(dbName, 2);
       r.onupgradeneeded = () => {
         const db = r.result;
         if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('contents')) db.createObjectStore('contents', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('audio')) db.createObjectStore('audio'); // âm thanh tải về nghe không cần mạng
       };
-      r.onsuccess = () => { this.db = r.result; res(); };
+      r.onsuccess = () => { this.db = r.result; this.name = dbName; res(); };
       r.onerror = () => rej(r.error);
     });
   },
@@ -358,25 +372,92 @@ const Sheet = {
 $('#sheet-close').onclick = () => Sheet.close();
 $('#sheet-backdrop').onclick = () => Sheet.close();
 
-/* ------------------------------------------------------------- login */
+/* ------------------------------------------------------------- login & quản lý phiên tách biệt */
+async function setAuthSession(r) {
+  if (typeof Offline !== 'undefined' && Offline.job) Offline.cancel();
+  if (typeof P !== 'undefined' && P.reset) P.reset();
+  if (typeof Reader !== 'undefined') { Reader.meta = null; Reader.shareSig = ''; }
+  Sync.pending.clear();
+  clearTimeout(Sync.timer);
+  Cover.cache.clear();
+
+  API.token = r.token || '';
+  API.uid = r.uid || 'owner';
+  API.role = r.role || 'owner';
+  API.userName = r.name || '';
+  localStorage.setItem('nt_token', API.token);
+  localStorage.setItem('nt_uid', API.uid);
+  localStorage.setItem('nt_role', API.role);
+  localStorage.setItem('nt_uname', API.userName);
+
+  try { await DB.open(API.uid); } catch (_) { /* */ }
+  if (typeof Stats !== 'undefined' && Stats.loadLocal) Stats.loadLocal();
+}
+
+function clearAuthSession() {
+  if (typeof Offline !== 'undefined' && Offline.job) Offline.cancel();
+  if (typeof P !== 'undefined' && P.reset) P.reset();
+  if (typeof Reader !== 'undefined') { Reader.meta = null; Reader.shareSig = ''; }
+  Sync.pending.clear();
+  clearTimeout(Sync.timer);
+  Cover.cache.clear();
+
+  API.token = '';
+  API.uid = 'owner';
+  API.role = 'owner';
+  API.userName = '';
+  localStorage.removeItem('nt_token');
+  localStorage.removeItem('nt_uid');
+  localStorage.removeItem('nt_role');
+  localStorage.removeItem('nt_uname');
+}
+
 function showLogin() {
   P.pauseSilently?.();
   show('login');
-  setTimeout(() => $('#login-pw').focus(), 50);
+  setTimeout(() => {
+    const u = $('#login-user');
+    (u && !u.hidden ? u : $('#login-pw'))?.focus();
+  }, 50);
 }
+$('#login-mode-tog').onclick = () => {
+  const u = $('#login-user'), sub = $('#login-sub'), tog = $('#login-mode-tog');
+  const toSpace = u.hidden;
+  u.hidden = !toSpace;
+  if (!toSpace) u.value = '';
+  sub.textContent = toSpace ? 'Đăng nhập vào kho tài khoản riêng của bạn' : 'Nhập mật khẩu kho sách của bạn';
+  tog.textContent = toSpace ? '← Quay lại đăng nhập chủ kho bằng mật khẩu' : 'Đăng nhập bằng tài khoản riêng đã tạo →';
+  (toSpace ? u : $('#login-pw')).focus();
+};
 $('#login-form').onsubmit = async (e) => {
   e.preventDefault();
   const err = $('#login-err'); err.hidden = true;
-  const btn = e.target.querySelector('button'); btn.disabled = true;
+  const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+  const u = $('#login-user');
+  const username = (u && !u.hidden) ? u.value.trim() : '';
   try {
-    const r = await API.json('/api/login', { json: { password: $('#login-pw').value }, noAuthRedirect: true });
-    API.token = r.token; localStorage.setItem('nt_token', r.token);
+    const r = await API.json('/api/login', { json: { username, password: $('#login-pw').value }, noAuthRedirect: true });
+    await setAuthSession(r);
     $('#login-pw').value = '';
+    if (u) u.value = '';
     await Library.show();
   } catch (ex) {
     err.textContent = ex.message; err.hidden = false;
   } finally { btn.disabled = false; }
 };
+$('#btn-guest-go').onclick = async (e) => {
+  const btn = e.currentTarget; btn.disabled = true;
+  const err = $('#login-err'); err.hidden = true;
+  try {
+    const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
+    await setAuthSession(r);
+    await Library.show();
+    toast('👋 Đã mở kho riêng độc lập trên thiết bị này — hãy thêm tài liệu của bạn để nghe ngay!', 4800);
+  } catch (ex) {
+    err.textContent = ex.message; err.hidden = false;
+  } finally { btn.disabled = false; }
+};
+$('#btn-space-reg').onclick = () => ToolShare.openAccountSheet('reg');
 
 /* ============================================================= SYNC */
 const SERVER_FIELDS = [
@@ -390,9 +471,9 @@ const Sync = {
   online: false,
   pending: new Map(),
   timer: null,
-  /** Lấy thư viện từ máy chủ và hợp nhất với bản trên thiết bị (bản nào mới hơn thì giữ). */
+  /** Lấy thư viện từ máy chủ và hợp nhất với bản trên thiết bị (chế độ khách dùng riêng không đồng bộ lên kho chủ). */
   async pull() {
-    if (!DB.db) return false;
+    if (!DB.db || API.role === 'guest') return false;
     let res;
     try { res = await API.json('/api/library', { noAuthRedirect: true }); } catch (_) { this.online = false; return false; }
     this.online = true;
@@ -433,6 +514,7 @@ const Sync = {
   },
   /** Gửi vị trí đang nghe / đánh dấu lên máy chủ (gom lại, tối đa 1 lần / 4 giây). */
   push(meta, now) {
+    if (API.role === 'guest') return;
     this.pending.set(
       meta.id,
       pick(meta, ['pos', 'finished', 'opened', 'title', 'cat', 'cat_manual', 'fav', 'series', 'series_manual', 'vol', 'code', 'sub', 'bookmarks', 'updated'])
@@ -441,6 +523,7 @@ const Sync = {
     if (now) this.flush(true); else this.timer = setTimeout(() => this.flush(), 4000);
   },
   flush(keepalive) {
+    if (API.role === 'guest') { this.pending.clear(); return; }
     const items = [...this.pending.entries()]; this.pending.clear();
     for (const [id, body] of items) {
       fetch(`/api/library/${encodeURIComponent(id)}`, {
@@ -459,6 +542,7 @@ const Library = {
     show('library');
     if (location.hash) history.replaceState(null, '', location.pathname);
     MiniPlayer.update();
+    ToolShare.renderSpaceBar();
     Stats.renderBanner();
     await this.render();
     if (await Sync.pull()) { await this.render(); Stats.renderBanner(); }
@@ -829,8 +913,20 @@ const Library = {
     const body = Sheet.open('✨ Chuẩn hóa & Biên mục Kho sách khoa học', `
       <p class="note">Đang phân tích cấu trúc kho sách, kiểm tra bảng mã tiếng Việt cũ (TCVN3/VNI), nhận diện Bộ sách nhiều tập và rà soát bản trùng...</p>`);
     try {
-      const res = await API.json('/api/library/organize', { json: { deduplicate: false } });
-      await Sync.pull();
+      let res;
+      if (API.role === 'guest') {
+        const localDocs = await DB.all('docs');
+        const seen = new Map();
+        let dupCnt = 0;
+        for (const d of localDocs) {
+          const key = foldVi(d.title || '') + '|' + Math.round((d.chars || 0) / 500);
+          if (seen.has(key)) dupCnt++; else seen.set(key, d);
+        }
+        res = { total: localDocs.length, repaired_encoding: 0, recataloged: localDocs.length, duplicates_found: dupCnt };
+      } else {
+        res = await API.json('/api/library/organize', { json: { deduplicate: false } });
+        await Sync.pull();
+      }
       Cover.cache.clear();
       await this.render();
 
@@ -858,6 +954,28 @@ const Library = {
       if (ddBtn) ddBtn.onclick = async () => {
         ddBtn.disabled = true; ddBtn.textContent = 'Đang gộp bản trùng...';
         try {
+          if (API.role === 'guest') {
+            const localDocs = await DB.all('docs');
+            const groups = new Map();
+            for (const d of localDocs) {
+              const key = foldVi(d.title || '') + '|' + Math.round((d.chars || 0) / 500);
+              if (!groups.has(key)) groups.set(key, []);
+              groups.get(key).push(d);
+            }
+            let merged = 0;
+            for (const arr of groups.values()) {
+              if (arr.length < 2) continue;
+              arr.sort((a, b) => ((b.pos || 0) + (b.bookmarks?.length || 0) * 50) - ((a.pos || 0) + (a.bookmarks?.length || 0) * 50));
+              for (const drop of arr.slice(1)) {
+                await DB.del('docs', drop.id); await DB.del('contents', drop.id); await DB.delPrefix('audio', drop.id + '|');
+                merged++;
+              }
+            }
+            await this.render();
+            Sheet.close();
+            toast(`✨ Đã gộp ${merged} bản trùng trong kho riêng trên máy này`);
+            return;
+          }
           const r2 = await API.json('/api/library/organize', { json: { deduplicate: true } });
           await Sync.pull();
           await this.render();
@@ -931,17 +1049,20 @@ const Library = {
   },
   async remove(id) {
     const d = await DB.get('docs', id);
-    if (!d || !confirm(`Xoá "${d.title}" khỏi kho sách (trên mọi thiết bị)?`)) return;
+    const scopeTxt = API.role === 'guest' ? 'khỏi kho riêng trên thiết bị này' : 'khỏi kho sách (trên mọi thiết bị của bạn)';
+    if (!d || !confirm(`Xoá "${d.title}" ${scopeTxt}?`)) return;
     if (Offline.job?.id === id) Offline.cancel();
     if (Reader.meta?.id === id) { P.pause(); P.reset(); Reader.meta = null; MiniPlayer.update(); }
     await DB.del('docs', id); await DB.del('contents', id); await DB.delPrefix('audio', id + '|');
-    try { await API.req(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch (_) { /* */ }
+    if (API.role !== 'guest') {
+      try { await API.req(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch (_) { /* */ }
+    }
     this.render();
   },
-  /** Lưu tài liệu máy chủ vừa tạo (đã có sẵn trên máy chủ) vào thiết bị. */
+  /** Lưu tài liệu vừa trích xuất vào thiết bị hiện tại. */
   async saveFromServer(meta, doc) {
     await DB.put('contents', { id: meta.id, paragraphs: doc.paragraphs, chapters: doc.chapters });
-    await DB.put('docs', Object.assign({}, meta, { synced: true }));
+    await DB.put('docs', Object.assign({}, meta, { synced: API.role !== 'guest' }));
     return meta.id;
   },
 };
@@ -972,6 +1093,34 @@ $('#lib-shelves').addEventListener('click', (e) => {
   S.libShelf = b.dataset.shelf; saveSettings(); Library.render();
 });
 let _deepTimer = null;
+async function searchLocalGuestLibrary(clean) {
+  const fq = foldVi(clean);
+  const docs = await DB.all('docs');
+  const results = [];
+  for (const d of docs) {
+    const c = await DB.get('contents', d.id);
+    if (!c || !Array.isArray(c.paragraphs)) continue;
+    const chapByPara = new Map((c.chapters || []).map((ch) => [ch.p, ch.title]));
+    let curChap = d.title;
+    let segIdx = 0, totalHits = 0;
+    const matches = [];
+    for (let pi = 0; pi < c.paragraphs.length; pi++) {
+      if (chapByPara.has(pi)) curChap = chapByPara.get(pi);
+      const sents = c.paragraphs[pi].s || [];
+      for (const s of sents) {
+        if (foldVi(s).includes(fq)) {
+          totalHits++;
+          if (matches.length < 4) matches.push({ seg: segIdx, chapter: curChap, text: s.slice(0, 240) });
+        }
+        segIdx++;
+      }
+    }
+    if (totalHits > 0) results.push({ doc_id: d.id, title: d.title, cat: guessCat(d), total_hits: totalHits, matches });
+  }
+  results.sort((a, b) => b.total_hits - a.total_hits);
+  return { results };
+}
+
 async function runDeepLibrarySearch(q) {
   const box = $('#lib-deep');
   if (!box) return;
@@ -980,7 +1129,9 @@ async function runDeepLibrarySearch(q) {
   box.hidden = false;
   box.innerHTML = `<p class="note" style="margin:2px 4px">🔎 Đang quét từ khoá "<b>${esc(clean)}</b>" bên trong toàn bộ thư viện...</p>`;
   try {
-    const r = await API.json('/api/library/search', { json: { q: clean } });
+    const r = API.role === 'guest'
+      ? await searchLocalGuestLibrary(clean)
+      : await API.json('/api/library/search', { json: { q: clean } });
     if ($('#lib-q').value.trim() !== clean) return;
     const res = r.results || [];
     if (!res.length) { box.hidden = true; box.innerHTML = ''; return; }
@@ -3550,13 +3701,19 @@ const Scanner = {
 $('#btn-scan').onclick = () => Scanner.open();
 
 const Stats = {
-  data: Object.assign({ goal_min: 30, days: {} }, JSON.parse(localStorage.getItem('nt_stats') || '{}')),
+  data: { goal_min: 30, days: {} },
   unsentSec: 0,
+  storageKey() { return (!API.uid || API.uid === 'owner') ? 'nt_stats' : ('nt_stats_' + API.uid); },
+  loadLocal() {
+    this.data = Object.assign({ goal_min: 30, days: {} }, JSON.parse(localStorage.getItem(this.storageKey()) || '{}'));
+    this.unsentSec = 0;
+  },
   todayKey(d = new Date()) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   },
-  saveLocal() { localStorage.setItem('nt_stats', JSON.stringify(this.data)); },
+  saveLocal() { localStorage.setItem(this.storageKey(), JSON.stringify(this.data)); },
   async pull() {
+    if (API.role === 'guest') { this.renderBanner(); return; }
     try {
       const r = await API.json('/api/stats', { noAuthRedirect: true });
       if (r && r.days) {
@@ -3586,6 +3743,7 @@ const Stats = {
     const add = this.unsentSec;
     this.unsentSec = 0;
     this.saveLocal();
+    if (API.role === 'guest') return;
     const day = this.todayKey();
     API.json('/api/stats', { json: { day, add_sec: add }, noAuthRedirect: true }).then((r) => {
       if (r?.days) {
@@ -3678,8 +3836,9 @@ const Stats = {
     });
   },
 };
-$('#lib-stats').onclick = () => Stats.open();
+    $('#lib-stats').onclick = () => Stats.open();
 $('#goal-bar').onclick = () => Stats.open();
+Stats.loadLocal();
 
 /* ---------- ⚖️ Cổng Chính sách, Luật & Văn bản Đảng + Tự động cập nhật ---------- */
 const PolicyHub = {
@@ -3718,6 +3877,10 @@ const PolicyHub = {
     const renderAutoBox = () => {
       const c = this.cfg;
       if (!c) return;
+      if (c.guest_or_space || API.role !== 'owner') {
+        autoBox.innerHTML = `<div class="note" style="margin:0;font-size:12.8px">💡 Chọn bất kỳ văn bản mới của <b>🚩 Đảng · 🏛️ Quốc hội · 🏢 Chính phủ</b> bên dưới để tải thẳng vào <b>kho sách riêng của bạn</b> và nghe ngay.</div>`;
+        return;
+      }
       const srcs = (c.sources || []).map((s) => srcLabels[s] || s);
       const lastTxt = c.last_check
         ? `Kiểm tra gần nhất: ${fmtDate(c.last_check)} (${new Date(c.last_check).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })})`
@@ -3919,7 +4082,47 @@ const DocCompare = {
       const btn = e.target; btn.disabled = true; btn.textContent = 'Đang đối chiếu...';
       const resBox = body.querySelector('#cmp-res');
       try {
-        const r = await API.json('/api/library/compare', { json: { base_id: body.querySelector('#cmp-base').value, target_id: targetId } });
+        const baseId = body.querySelector('#cmp-base').value;
+        let r;
+        if (API.role === 'guest') {
+          const bc = await DB.get('contents', baseId), tc = await DB.get('contents', targetId);
+          const td = await DB.get('docs', targetId);
+          if (!bc || !tc) throw new Error('Không tìm thấy nội dung tài liệu trên thiết bị này');
+          const tokSet = (s) => new Set(foldVi(s).split(/[^a-z0-9]+/).filter((w) => w.length >= 2));
+          const baseSets = (bc.paragraphs || []).map((p) => tokSet((p.s || []).join(' '))).filter((s) => s.size >= 4);
+          const chapMap = new Map((tc.chapters || []).map((c) => [c.p, c.title]));
+          let curChap = td?.title || 'Văn bản', segIdx = 0, sameCnt = 0;
+          const newItems = [];
+          for (let pi = 0; pi < (tc.paragraphs || []).length; pi++) {
+            if (chapMap.has(pi)) curChap = chapMap.get(pi);
+            const sents = tc.paragraphs[pi].s || [];
+            const txt = sents.join(' ').trim();
+            const ts = tokSet(txt);
+            if (ts.size >= 5) {
+              let best = 0;
+              for (const bs of baseSets) {
+                let inter = 0;
+                for (const w of ts) if (bs.has(w)) inter++;
+                const sim = inter / Math.max(ts.size, bs.size);
+                if (sim > best) best = sim;
+                if (best >= 0.72) break;
+              }
+              if (best >= 0.58) sameCnt++;
+              else newItems.push({ seg: segIdx, chapter: curChap, novelty: Math.round((1 - best) * 100), text: txt.slice(0, 320) });
+            }
+            segIdx += sents.length;
+          }
+          newItems.sort((a, b) => b.novelty - a.novelty);
+          const top = newItems.slice(0, 25);
+          r = {
+            new_count: newItems.length,
+            same_count: sameCnt,
+            new_items: top,
+            spoken_text: `Phát hiện ${newItems.length} đoạn mới hoặc sửa đổi. ` + top.slice(0, 8).map((x, idx) => `Điểm mới ${idx + 1}, tại ${x.chapter}: ${x.text}`).join('. '),
+          };
+        } else {
+          r = await API.json('/api/library/compare', { json: { base_id: baseId, target_id: targetId } });
+        }
         resBox.innerHTML = `
           <div class="sum-chip">Phát hiện <b>${r.new_count} đoạn có nội dung mới / sửa đổi</b> (và ${r.same_count} đoạn tương đồng).</div>
           ${r.new_items?.length ? `<button class="btn primary block" id="cmp-listen" style="margin:8px 0">▶ Nghe AI đọc tổng hợp các điểm mới</button>
@@ -4002,6 +4205,165 @@ $('#drive-prev').onclick = () => P.prev();
 $('#drive-next').onclick = () => P.next();
 $('#drive-bm').onclick = () => Bookmarks.quickToggle('yellow');
 
+/* ---------- 🎁 Gửi riêng công cụ cho người khác & Kho tài khoản độc lập ---------- */
+const ToolShare = {
+  toolUrl() {
+    const isLocal = /^(localhost|127\.0\.0\.1)$/i.test(location.hostname);
+    const base = isLocal ? 'https://nghe-tai-lieu.onrender.com' : `${location.origin}${location.pathname.replace(/\/$/, '')}`;
+    return `${base}/#cong-cu`;
+  },
+  renderSpaceBar() {
+    const bar = $('#space-bar');
+    if (!bar) return;
+    if (API.role === 'owner') {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    if (API.role === 'guest') {
+      bar.innerHTML = `
+        <div><b>👋 Kho riêng trên thiết bị này</b> <span class="muted">· Tài liệu bạn thêm chỉ lưu trên máy bạn, tách biệt 100%</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="series-play" id="sp-bar-sync">🔐 Đồng bộ ĐT ↔ Máy tính</button>
+          <button type="button" class="series-tog" id="sp-bar-login">Đổi tài khoản</button>
+        </div>`;
+      bar.querySelector('#sp-bar-sync').onclick = () => this.openAccountSheet('reg');
+      bar.querySelector('#sp-bar-login').onclick = () => this.openAccountSheet('login');
+    } else {
+      bar.innerHTML = `
+        <div><b>👤 Kho riêng: ${esc(API.userName || API.uid)}</b> <span class="muted">· Đang đồng bộ độc lập giữa các máy của bạn</span></div>
+        <button type="button" class="series-tog" id="sp-bar-out">Đăng xuất</button>`;
+      bar.querySelector('#sp-bar-out').onclick = () => { clearAuthSession(); showLogin(); };
+    }
+  },
+  open() {
+    const url = this.toolUrl();
+    const isOwner = API.role === 'owner';
+    const body = Sheet.open('🎁 Gửi công cụ cho người khác dùng riêng', `
+      <p class="note" style="margin-top:0">
+        Gửi đường link bên dưới cho bạn bè, đồng nghiệp để họ sử dụng <b>công cụ Nghe Tài Liệu</b> với <b>kho sách trống hoàn toàn độc lập</b>:
+      </p>
+      <div class="share-url-box" id="tool-share-url">${esc(url)}</div>
+      <div class="row-btns" style="margin-top:10px">
+        <button type="button" class="btn primary" id="tool-copy-btn">📋 Sao chép link công cụ</button>
+        <button type="button" class="btn ghost" id="tool-native-share">📲 Gửi qua Zalo / Tin nhắn</button>
+      </div>
+      <div class="sum-sec" style="margin-top:14px">
+        <h4>🔒 Cách ly dữ liệu tuyệt đối 100%</h4>
+        <div class="sum-chip">1️⃣ <b>Không gửi kèm tài liệu của bạn:</b> Người nhận mở link lên là một <b>kho trống mới tinh</b>, không nhìn thấy bất kỳ cuốn sách hay văn bản nào của bạn.</div>
+        <div class="sum-chip">2️⃣ <b>Không cần mật khẩu của bạn:</b> Người nhận bấm link là dùng ngay đầy đủ giọng đọc AI, quét sách, nghe Luật & Nghị quyết.</div>
+        <div class="sum-chip">3️⃣ <b>Tài liệu người khác thêm không liên quan đến bạn:</b> Ai tải file nào lên thì chỉ nằm ở kho riêng của người đó — tuyệt đối không xuất hiện trong kho của bạn.</div>
+      </div>
+      ${!isOwner ? `<div class="field" style="margin-top:14px">
+        <label>Kho hiện tại của bạn</label>
+        <button type="button" class="btn primary-soft block" id="tool-open-acc">
+          ${API.role === 'guest' ? '🔐 Tạo tài khoản riêng để đồng bộ Điện thoại ↔ Máy tính' : `👤 Đang dùng tài khoản riêng: ${esc(API.userName)} · Đổi tài khoản`}
+        </button>
+      </div>` : ''}`);
+
+    body.querySelector('#tool-copy-btn').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast('✅ Đã sao chép link công cụ! Bạn dán gửi qua Zalo cho người khác được ngay.', 4800);
+      } catch (_) {
+        toast('Hãy chạm giữ vào ô đường link để sao chép');
+      }
+    };
+    body.querySelector('#tool-native-share').onclick = async () => {
+      if (navigator.share) {
+        try {
+          await navigator.share({
+            title: 'Công cụ Nghe Tài Liệu bằng giọng AI',
+            text: 'Gửi bạn công cụ nghe đọc tài liệu Word, PDF, sách & văn bản pháp luật bằng giọng AI (kho riêng độc lập):',
+            url,
+          });
+          return;
+        } catch (_) { /* */ }
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        toast('✅ Đã sao chép link công cụ để bạn dán vào Zalo / Tin nhắn!', 4800);
+      } catch (_) { /* */ }
+    };
+    const accBtn = body.querySelector('#tool-open-acc');
+    if (accBtn) accBtn.onclick = () => this.openAccountSheet(API.role === 'guest' ? 'reg' : 'login');
+  },
+  async migrateGuestDocsToAccount(guestDocsWithContent) {
+    let moved = 0;
+    for (const item of guestDocsWithContent) {
+      try {
+        await API.json('/api/library/import', {
+          json: { meta: pick(item.meta, SERVER_FIELDS), content: { paragraphs: item.content.paragraphs, chapters: item.content.chapters || [] } },
+        });
+        moved++;
+      } catch (_) { /* */ }
+    }
+    return moved;
+  },
+  openAccountSheet(defaultTab = 'reg') {
+    let tab = defaultTab;
+    const body = Sheet.open('🔐 Tài khoản kho sách riêng độc lập', `
+      <p class="note" style="margin-top:0">Tạo một tài khoản miễn phí của riêng bạn để đồng bộ tài liệu và vị trí đang nghe giữa <b>điện thoại & máy tính của bạn</b> (tách biệt 100% với mọi người khác).</p>
+      <div class="seg-ctl" id="sp-tabs">
+        <button type="button" data-sptab="reg" class="${tab === 'reg' ? 'sel' : ''}">✨ Tạo tài khoản mới</button>
+        <button type="button" data-sptab="login" class="${tab === 'login' ? 'sel' : ''}">🔑 Đã có tài khoản</button>
+      </div>
+      <form id="sp-form" style="display:grid;gap:10px;margin-top:12px">
+        <input type="text" id="sp-user" placeholder="Tên tài khoản riêng (ví dụ: minhanh88)" minlength="2" maxlength="40" required autocomplete="username">
+        <input type="password" id="sp-pw" placeholder="Mật khẩu riêng (từ 4 ký tự)" minlength="4" maxlength="120" required autocomplete="new-password">
+        <button type="submit" class="btn primary block" id="sp-submit">${tab === 'reg' ? 'Tạo kho riêng & Đồng bộ ngay' : 'Đăng nhập kho riêng'}</button>
+        <p id="sp-err" class="err" hidden style="margin:0"></p>
+      </form>`);
+
+    const subBtn = body.querySelector('#sp-submit'), errEl = body.querySelector('#sp-err');
+    body.querySelector('#sp-tabs').onclick = (e) => {
+      const b = e.target.closest('[data-sptab]'); if (!b) return;
+      tab = b.dataset.sptab;
+      body.querySelectorAll('[data-sptab]').forEach((x) => x.classList.toggle('sel', x === b));
+      subBtn.textContent = tab === 'reg' ? 'Tạo kho riêng & Đồng bộ ngay' : 'Đăng nhập kho riêng';
+      errEl.hidden = true;
+    };
+    body.querySelector('#sp-form').onsubmit = async (e) => {
+      e.preventDefault();
+      errEl.hidden = true;
+      subBtn.disabled = true;
+      const username = body.querySelector('#sp-user').value.trim();
+      const password = body.querySelector('#sp-pw').value;
+
+      // Nếu đang ở chế độ khách và đã lỡ tải sách lên máy này -> gom sẵn để chuyển sang tài khoản riêng mới!
+      const guestItems = [];
+      if (API.role === 'guest' && DB.db) {
+        try {
+          for (const m of await DB.all('docs')) {
+            const c = await DB.get('contents', m.id);
+            if (c?.paragraphs) guestItems.push({ meta: m, content: c });
+          }
+        } catch (_) { /* */ }
+      }
+
+      try {
+        const ep = tab === 'reg' ? '/api/space/register' : '/api/space/login';
+        const r = await API.json(ep, { json: { username, password }, noAuthRedirect: true });
+        await setAuthSession(r);
+        let moved = 0;
+        if (guestItems.length) moved = await this.migrateGuestDocsToAccount(guestItems);
+        Sheet.close();
+        await Library.show();
+        toast(moved > 0
+          ? `🎉 Đã mở kho riêng "${r.name}" và chuyển ${moved} tài liệu vừa thêm vào tài khoản của bạn!`
+          : `🎉 Đã vào kho sách riêng của "${r.name}"!`, 5000);
+      } catch (ex) {
+        errEl.textContent = ex.message;
+        errEl.hidden = false;
+      } finally {
+        subBtn.disabled = false;
+      }
+    };
+  },
+};
+$('#lib-share-tool').onclick = () => ToolShare.open();
+
 /* ---------- cài đặt chung ---------- */
 let installEvt = null;
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; });
@@ -4013,6 +4375,11 @@ $('#lib-settings').onclick = async () => {
   } catch (_) { /* */ }
   const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const modeDesc = API.role === 'guest'
+    ? '🔒 <b>Kho riêng trên thiết bị này:</b> tài liệu bạn tải lên chỉ lưu trên máy của bạn, hoàn toàn độc lập với mọi người khác.'
+    : API.role === 'user'
+      ? `🔄 <b>Kho tài khoản riêng (${esc(API.userName)}):</b> đồng bộ độc lập giữa điện thoại và máy tính của riêng bạn.`
+      : '🔄 <b>Đồng bộ kho chính:</b> tài liệu tải lên ở máy nào cũng hiện trên mọi máy của bạn và nghe tiếp đúng chỗ đang dở.';
   const body = Sheet.open('Cài đặt', `
     <div class="field"><label>Giọng đọc mặc định</label>${voiceOptionsHTML()}</div>
     <div class="field"><label>Khi giọng Microsoft đang bận</label>
@@ -4020,18 +4387,23 @@ $('#lib-settings').onclick = async () => {
       <button data-pms="0" class="${S.preferMS ? '' : 'sel'}">Dùng tạm Google</button></div>
       <p class="note">"Chờ giọng chuẩn": kiên nhẫn thử lại giọng Microsoft tự nhiên hơn, chỉ dùng Google khi thật sự cần.</p></div>
     <div class="field"><label>Giao diện</label>${themeCtl()}</div>
+    <button class="btn primary-soft block" id="open-share-tool" style="margin:10px 0">🎁 Gửi công cụ cho người khác dùng riêng (không kèm tài liệu)</button>
+    ${API.role === 'guest' ? '<button class="btn ghost block" id="open-space-acc" style="margin:8px 0">🔐 Tạo tài khoản riêng để đồng bộ ĐT ↔ Máy tính</button>' : ''}
     <button class="btn ghost block" id="open-dict" style="margin:10px 0">📖 Từ điển viết tắt & phát âm riêng</button>
     ${standalone ? '' : `<div class="field"><label>Cài như ứng dụng trên điện thoại</label>
       ${installEvt ? '<button class="btn primary block" id="do-install">Cài đặt ứng dụng</button>' :
         `<p class="note">${isIOS ? 'Trên iPhone: mở bằng <b>Safari</b> → bấm nút <b>Chia sẻ</b> (ô vuông có mũi tên) → <b>Thêm vào MH chính</b>.'
           : 'Trên Android: mở menu ⋮ của Chrome → <b>Thêm vào màn hình chính</b> / <b>Cài đặt ứng dụng</b>.'}</p>`}</div>`}
-    <p class="note">🔄 <b>Đồng bộ:</b> tài liệu tải lên ở máy nào cũng hiện trên mọi máy khác (điện thoại, máy tính) và nghe tiếp đúng chỗ đang dở.
-      ${CONFIG.persistent === false ? '<br>⚠️ Máy chủ chưa có nơi lưu bền vững: thư viện trên máy chủ có thể mất khi máy chủ khởi động lại (bản trên thiết bị vẫn còn).' : ''}</p>
+    <p class="note">${modeDesc}
+      ${API.role !== 'guest' && CONFIG.persistent === false ? '<br>⚠️ Máy chủ chưa có nơi lưu bền vững: thư viện trên máy chủ có thể mất khi máy chủ khởi động lại (bản trên thiết bị vẫn còn).' : ''}</p>
     <p class="note">Bản sao tài liệu và âm thanh tải về được lưu trên thiết bị này. ${storage}</p>
-    ${CONFIG.password_required ? '<button class="btn ghost block" id="do-logout">Đăng xuất</button>' : ''}
+    ${(CONFIG.password_required || API.token) ? `<button class="btn ghost block" id="do-logout">${API.role === 'guest' ? 'Thoát về màn hình đăng nhập' : 'Đăng xuất'}</button>` : ''}
     <p class="note" style="text-align:center;margin-top:16px">Nghe Tài Liệu v${esc(CONFIG.version || '')}</p>`);
   bindVoicePicker(body);
   bindThemeCtl(body);
+  body.querySelector('#open-share-tool').onclick = () => ToolShare.open();
+  const spAcc = body.querySelector('#open-space-acc');
+  if (spAcc) spAcc.onclick = () => ToolShare.openAccountSheet('reg');
   body.querySelector('#open-dict').onclick = () => Pronounce.open();
   body.addEventListener('click', (e) => {
     const b = e.target.closest('[data-pms]'); if (!b) return;
@@ -4041,12 +4413,12 @@ $('#lib-settings').onclick = async () => {
   const ib = body.querySelector('#do-install');
   if (ib) ib.onclick = async () => { installEvt.prompt(); await installEvt.userChoice; installEvt = null; Sheet.close(); };
   const lo = body.querySelector('#do-logout');
-  if (lo) lo.onclick = () => { API.token = ''; localStorage.removeItem('nt_token'); Sheet.close(); showLogin(); };
+  if (lo) lo.onclick = () => { clearAuthSession(); Sheet.close(); showLogin(); };
 };
 
 /* ============================================================= BOOT */
 (async function boot() {
-  try { await DB.open(); } catch (e) { toast('Trình duyệt không cho lưu dữ liệu (chế độ ẩn danh?)', 6000); }
+  try { await DB.open(API.uid); } catch (e) { toast('Trình duyệt không cho lưu dữ liệu (chế độ ẩn danh?)', 6000); }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) { /* */ }
   const cachedCfg = JSON.parse(localStorage.getItem('nt_config') || 'null');
   if (cachedCfg && Array.isArray(cachedCfg.voices) && cachedCfg.voices.length) CONFIG = cachedCfg;
@@ -4089,7 +4461,7 @@ $('#lib-settings').onclick = async () => {
   applyVoiceConfig();
 
   // Nếu mở từ đường link chia sẻ chỉ-nghe (#share=docId.sig) -> vào thẳng bài đọc, không cần mật khẩu thư viện chính
-  const sh = location.hash.match(/^#share=([^.]+)\.([A-Za-z0-9_-]+)$/);
+  const sh = location.hash.match(/^#share=([^.]+)\.([A-Za-z0-9_~-]+)$/);
   if (sh) {
     try {
       const r = await API.json(`/api/share/${encodeURIComponent(sh[1])}?s=${encodeURIComponent(sh[2])}`, { noAuthRedirect: true });
@@ -4099,11 +4471,45 @@ $('#lib-settings').onclick = async () => {
     }
   }
 
+  // Nếu người khác mở từ đường link chia sẻ công cụ (#cong-cu) -> tự mở kho trống độc lập ngay lập tức, không hỏi mật khẩu của chủ kho!
+  if (/^#(cong-cu|tool|dung-rieng)\b/i.test(location.hash)) {
+    let activeOwner = false;
+    if (API.token && API.role === 'owner') {
+      try {
+        const me = await API.json('/api/me', { noAuthRedirect: true });
+        activeOwner = me?.role === 'owner';
+      } catch (_) { activeOwner = false; }
+    }
+    if (activeOwner) {
+      history.replaceState(null, '', location.pathname);
+      Stats.pull();
+      await Library.show();
+      ToolShare.open();
+      toast('🎁 Đây là link gửi công cụ — khi người khác mở sẽ vào kho trống độc lập 100%', 5200);
+      return;
+    }
+    try {
+      if (!gotFreshCfg) await cfgPromise;
+      const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
+      await setAuthSession(r);
+      history.replaceState(null, '', location.pathname);
+      await Library.show();
+      toast('👋 Chào mừng bạn! Đây là kho nghe tài liệu riêng của bạn (trống & độc lập 100%)', 5200);
+      return;
+    } catch (e) {
+      toast('Đang kết nối công cụ: ' + (e.message || ''), 5000);
+    }
+  }
+
   if (CONFIG.password_required && !API.token) return showLogin();
   if (CONFIG.password_required && gotFreshCfg) {
-    // kiểm tra token còn hiệu lực
-    try { await API.req('/api/me', { noAuthRedirect: true }); }
-    catch (e) { if (/đăng nhập/i.test(e.message)) return showLogin(); }
+    // kiểm tra token còn hiệu lực & đồng bộ đúng vai trò kho dữ liệu
+    try {
+      const me = await API.json('/api/me', { noAuthRedirect: true });
+      if (me?.uid && (me.uid !== API.uid || me.role !== API.role)) {
+        await setAuthSession({ token: API.token, uid: me.uid, role: me.role, name: me.name });
+      }
+    } catch (e) { if (/đăng nhập/i.test(e.message)) return showLogin(); }
   }
   const m = location.hash.match(/^#doc=(.+)$/);
   if (m && DB.db) {

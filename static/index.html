@@ -56,12 +56,20 @@
   <div class="login-card">
     <div class="logo-big"><svg><use href="#i-headphones"/></svg></div>
     <h1>Nghe Tài Liệu</h1>
-    <p class="muted">Nhập mật khẩu để sử dụng</p>
+    <p class="muted" id="login-sub">Nhập mật khẩu kho sách của bạn</p>
     <form id="login-form">
+      <input id="login-user" type="text" autocomplete="username" placeholder="Tên tài khoản riêng (bỏ trống nếu là chủ kho)" hidden>
       <input id="login-pw" type="password" autocomplete="current-password" placeholder="Mật khẩu" required>
       <button class="btn primary block" type="submit">Vào nghe</button>
       <p id="login-err" class="err" hidden></p>
     </form>
+    <button type="button" class="link-btn" id="login-mode-tog">Đăng nhập bằng tài khoản riêng đã tạo →</button>
+    <div class="login-alt" id="login-guest-box">
+      <div class="login-sep"><span>Bạn được chia sẻ công cụ này?</span></div>
+      <button type="button" class="btn primary-soft block" id="btn-guest-go">🚀 Dùng ngay công cụ (Kho trống độc lập)</button>
+      <button type="button" class="btn ghost block" id="btn-space-reg">✨ Tạo tài khoản riêng (Đồng bộ ĐT ↔ Máy tính)</button>
+      <p class="note" style="margin:4px 0 0;font-size:12.2px">Kho sách của mỗi người tách biệt hoàn toàn 100%, không ai nhìn thấy tài liệu của ai.</p>
+    </div>
   </div>
 </section>
 
@@ -69,6 +77,7 @@
 <section id="view-library" class="view" hidden>
   <header class="topbar">
     <div class="brand"><span class="brand-ico"><svg><use href="#i-headphones"/></svg></span>Nghe Tài Liệu</div>
+    <button class="tool-share-pill" id="lib-share-tool" type="button" aria-label="Gửi công cụ cho người khác dùng riêng" title="Gửi riêng công cụ này cho người khác dùng (không kèm tài liệu của bạn)"><svg><use href="#i-share"/></svg><span>Gửi công cụ</span></button>
     <button class="icon-btn" id="lib-stats" aria-label="Thống kê & Mục tiêu"><svg><use href="#i-chart"/></svg></button>
     <button class="icon-btn" id="lib-settings" aria-label="Cài đặt"><svg><use href="#i-gear"/></svg></button>
   </header>
@@ -86,6 +95,7 @@
         <button class="btn ghost big" id="btn-paste"><svg><use href="#i-paste"/></svg> Dán chữ / link</button>
       </div>
     </div>
+    <div id="space-bar" class="space-card" hidden></div>
     <div id="goal-bar" class="goal-card" hidden></div>
     <div id="job-list"></div>
     <div id="lib-spotlight" class="spotlight-wrap" hidden></div>

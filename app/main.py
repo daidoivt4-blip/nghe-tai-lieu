@@ -18,10 +18,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import tts
+from . import catalog, tts
 from .extract import ExtractError, _tesseract_available, extract, extract_images, extract_url
 from .policy import ISSUER_LABELS, ISSUER_SERIES, fetch_autosync_candidates, fetch_policies
-from .store import auto_category, store
+from .store import Store, auto_category, store
 from .summarize import summarize_segments
 from .textproc import build_document
 
@@ -64,37 +64,127 @@ def _new_meta(doc: dict, filename: str) -> dict:
     }
 
 
-def _save_doc(doc: dict, filename: str) -> dict:
+def _save_doc(doc: dict, filename: str, target_store: Store | None = store) -> dict:
     meta = _new_meta(doc, filename)
-    saved = store.add(meta, {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]})
+    content = {"paragraphs": doc["paragraphs"], "chapters": doc["chapters"]}
+    if target_store is None:
+        # Chế độ khách dùng riêng công cụ: biên mục chuẩn xác nhưng KHÔNG ghi bất kỳ dữ liệu nào lên máy chủ của chủ sở hữu
+        enriched = catalog.catalog_document(meta, content, auto_retitle=True)
+        doc["title"] = enriched["title"]
+        return enriched
+    saved = target_store.add(meta, content)
     doc["title"] = saved["title"]
     return saved
 
 
-# ----------------------------------------------------------------------------- auth
+# ----------------------------------------------------------------------------- auth (chủ sở hữu + khách dùng riêng + tài khoản độc lập)
+def _secret_bytes() -> bytes:
+    return (APP_PASSWORD or "nghe-tai-lieu-open-secret").encode()
+
+
 def _token_for(pw: str) -> str:
     return hmac.new(pw.encode(), b"nghe-tai-lieu-v1", hashlib.sha256).hexdigest()
 
 
-def require_auth(x_token: str | None = Header(default=None)) -> None:
-    if not APP_PASSWORD:
-        return
-    if not x_token or not hmac.compare_digest(x_token, _token_for(APP_PASSWORD)):
+def _guest_token() -> str:
+    sig = hmac.new(_secret_bytes(), b"guest-tool-v1", hashlib.sha256).hexdigest()[:28]
+    return f"guest.{sig}"
+
+
+def _space_token(rec: dict) -> str:
+    uid = rec["uid"]
+    pw_part = rec["hash"][:16]
+    sig = hmac.new(_secret_bytes(), f"space-v1:{uid}:{pw_part}".encode(), hashlib.sha256).hexdigest()[:28]
+    return f"sp.{uid}.{sig}"
+
+
+def _resolve_token(x_token: str | None) -> dict | None:
+    if not x_token:
+        if not APP_PASSWORD:
+            return {"uid": "owner", "role": "owner", "name": "Chủ sở hữu"}
+        return None
+    tok = x_token.strip()
+    if APP_PASSWORD and hmac.compare_digest(tok, _token_for(APP_PASSWORD)):
+        return {"uid": "owner", "role": "owner", "name": "Chủ sở hữu"}
+    if not APP_PASSWORD and tok == "":
+        return {"uid": "owner", "role": "owner", "name": "Chủ sở hữu"}
+    if hmac.compare_digest(tok, _guest_token()):
+        return {"uid": "guest", "role": "guest", "name": "Kho riêng trên thiết bị này"}
+    if tok.startswith("sp."):
+        parts = tok.split(".")
+        if len(parts) == 3:
+            rec = store.space_by_uid(parts[1])
+            if rec and hmac.compare_digest(tok, _space_token(rec)):
+                return {"uid": rec["uid"], "role": "user", "name": rec["name"]}
+    return None
+
+
+def require_auth(x_token: str | None = Header(default=None)) -> dict:
+    actor = _resolve_token(x_token)
+    if actor is None:
         raise HTTPException(status_code=401, detail="Cần đăng nhập")
+    return actor
+
+
+def _store_for(actor: dict) -> Store | None:
+    role = actor.get("role")
+    if role == "owner":
+        return store
+    if role == "user":
+        return store.get_space(actor["uid"])
+    return None  # guest: lưu 100% cục bộ trên trình duyệt của người dùng đó
 
 
 class LoginIn(BaseModel):
     password: str
+    username: str = ""
+
+
+class SpaceAuthIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=40)
+    password: str = Field(..., min_length=4, max_length=120)
 
 
 @app.post("/api/login")
 async def login(body: LoginIn):
+    uname = (body.username or "").strip()
+    pw = body.password.strip()
+    if uname:
+        rec = await asyncio.to_thread(store.authenticate_space, uname, pw)
+        if rec:
+            return {"token": _space_token(rec), "uid": rec["uid"], "role": "user", "name": rec["name"]}
+        await asyncio.sleep(1.0)
+        raise HTTPException(status_code=401, detail="Sai tên tài khoản hoặc mật khẩu")
     if not APP_PASSWORD:
-        return {"token": ""}
-    if hmac.compare_digest(body.password.strip(), APP_PASSWORD):
-        return {"token": _token_for(APP_PASSWORD)}
+        return {"token": "", "uid": "owner", "role": "owner", "name": "Chủ sở hữu"}
+    if hmac.compare_digest(pw, APP_PASSWORD):
+        return {"token": _token_for(APP_PASSWORD), "uid": "owner", "role": "owner", "name": "Chủ sở hữu"}
     await asyncio.sleep(1.2)  # chống dò mật khẩu
     raise HTTPException(status_code=401, detail="Sai mật khẩu")
+
+
+@app.post("/api/guest")
+async def guest_session():
+    """Cấp phiên dùng công cụ độc lập cho người khác (lưu 100% trên thiết bị của họ, tách biệt hoàn toàn với chủ sở hữu)."""
+    return {"token": _guest_token(), "uid": "guest", "role": "guest", "name": "Kho riêng trên thiết bị"}
+
+
+@app.post("/api/space/register")
+async def space_register(body: SpaceAuthIn):
+    try:
+        rec = await asyncio.to_thread(store.register_space, body.username, body.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"token": _space_token(rec), "uid": rec["uid"], "role": "user", "name": rec["name"]}
+
+
+@app.post("/api/space/login")
+async def space_login(body: SpaceAuthIn):
+    rec = await asyncio.to_thread(store.authenticate_space, body.username, body.password)
+    if not rec:
+        await asyncio.sleep(1.0)
+        raise HTTPException(status_code=401, detail="Sai tên tài khoản hoặc mật khẩu")
+    return {"token": _space_token(rec), "uid": rec["uid"], "role": "user", "name": rec["name"]}
 
 
 @app.get("/api/config")
@@ -102,6 +192,8 @@ async def config():
     return {
         "version": VERSION,
         "password_required": bool(APP_PASSWORD),
+        "guest_enabled": True,
+        "spaces_enabled": True,
         "voices": tts.available_voices(),
         "default_voice": tts.default_voice(),
         "ocr": _tesseract_available(),
@@ -111,9 +203,9 @@ async def config():
     }
 
 
-@app.get("/api/me", dependencies=[Depends(require_auth)])
-async def me():
-    return {"ok": True}
+@app.get("/api/me")
+async def me(actor: dict = Depends(require_auth)):
+    return {"ok": True, "uid": actor["uid"], "role": actor["role"], "name": actor["name"]}
 
 
 @app.get("/api/health")
@@ -144,10 +236,10 @@ JOBS: dict[str, dict] = {}
 JOB_TTL = 3 * 3600
 
 
-def _new_job(kind: str) -> dict:
+def _new_job(kind: str, uid: str = "owner") -> dict:
     _cleanup_jobs()
     jid = uuid.uuid4().hex
-    job = {"id": jid, "kind": kind, "status": "running", "progress": 0.0, "message": "Đang xử lý...",
+    job = {"id": jid, "kind": kind, "uid": uid, "status": "running", "progress": 0.0, "message": "Đang xử lý...",
            "created": time.time(), "result": None, "error": None, "file": None}
     JOBS[jid] = job
     return job
@@ -169,24 +261,25 @@ def _public(job: dict) -> dict:
     return {k: job[k] for k in ("id", "kind", "status", "progress", "message", "result", "error")}
 
 
-@app.get("/api/jobs/{jid}", dependencies=[Depends(require_auth)])
-async def job_status(jid: str):
+@app.get("/api/jobs/{jid}")
+async def job_status(jid: str, actor: dict = Depends(require_auth)):
     job = JOBS.get(jid)
-    if not job:
+    if not job or job.get("uid") != actor["uid"]:
         raise HTTPException(404, "Không tìm thấy tác vụ (máy chủ có thể vừa khởi động lại)")
     return _public(job)
 
 
 # ----------------------------------------------------------------------------- extract
-@app.post("/api/extract", dependencies=[Depends(require_auth)])
-async def extract_file(file: UploadFile = File(...)):
+@app.post("/api/extract")
+async def extract_file(file: UploadFile = File(...), actor: dict = Depends(require_auth)):
     data = await file.read()
     if not data:
         raise HTTPException(400, "File rỗng")
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"File quá lớn (tối đa {MAX_UPLOAD_MB} MB)")
     name = file.filename or "tai-lieu"
-    job = _new_job("extract")
+    job = _new_job("extract", uid=actor["uid"])
+    target_st = _store_for(actor)
     title = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", os.path.basename(name)).replace("_", " ").strip() or "Tài liệu"
 
     def progress(p: float, msg: str) -> None:
@@ -202,7 +295,7 @@ async def extract_file(file: UploadFile = File(...)):
             doc = await asyncio.to_thread(build_document, blocks, title)
             if not doc["paragraphs"]:
                 raise ExtractError("Không tìm thấy nội dung chữ nào để đọc.")
-            meta = await asyncio.to_thread(_save_doc, doc, name)
+            meta = await asyncio.to_thread(_save_doc, doc, name, target_st)
             job["result"] = {"meta": meta, "doc": doc}
             job["status"] = "done"
             job["progress"] = 1.0
@@ -217,8 +310,8 @@ async def extract_file(file: UploadFile = File(...)):
     return {"job_id": job["id"]}
 
 
-@app.post("/api/extract-images", dependencies=[Depends(require_auth)])
-async def extract_multi_images(files: list[UploadFile] = File(...), title: str = Form(default="")):
+@app.post("/api/extract-images")
+async def extract_multi_images(files: list[UploadFile] = File(...), title: str = Form(default=""), actor: dict = Depends(require_auth)):
     """Nhận nhiều ảnh chụp trang sách từ camera điện thoại và ghép thành 1 cuốn tài liệu duy nhất."""
     if not files:
         raise HTTPException(400, "Chưa có ảnh trang sách nào")
@@ -236,7 +329,8 @@ async def extract_multi_images(files: list[UploadFile] = File(...), title: str =
     if not raw_pages:
         raise HTTPException(400, "Ảnh rỗng")
     doc_title = title.strip()[:200] or f"Sách chụp ({len(raw_pages)} trang)"
-    job = _new_job("extract")
+    job = _new_job("extract", uid=actor["uid"])
+    target_st = _store_for(actor)
 
     def progress(p: float, msg: str) -> None:
         job["progress"] = round(min(0.99, max(0.0, p)), 3)
@@ -249,7 +343,7 @@ async def extract_multi_images(files: list[UploadFile] = File(...), title: str =
             doc = await asyncio.to_thread(build_document, blocks, doc_title)
             if not doc["paragraphs"]:
                 raise ExtractError("Không nhận ra chữ nào trong các trang đã chụp.")
-            meta = await asyncio.to_thread(_save_doc, doc, "sach-chup.jpg")
+            meta = await asyncio.to_thread(_save_doc, doc, "sach-chup.jpg", target_st)
             job["result"] = {"meta": meta, "doc": doc}
             job["status"], job["progress"], job["message"] = "done", 1.0, "Xong"
         except ExtractError as e:
@@ -266,11 +360,10 @@ class UrlIn(BaseModel):
     url: str = Field(..., max_length=2000)
 
 
-@app.post("/api/extract-url", dependencies=[Depends(require_auth)])
-async def extract_from_url(body: UrlIn):
-    from .extract import extract_url
-
-    job = _new_job("extract")
+@app.post("/api/extract-url")
+async def extract_from_url(body: UrlIn, actor: dict = Depends(require_auth)):
+    job = _new_job("extract", uid=actor["uid"])
+    target_st = _store_for(actor)
 
     def progress(p: float, msg: str) -> None:
         job["progress"] = round(min(0.99, max(0.0, p)), 3)
@@ -282,7 +375,7 @@ async def extract_from_url(body: UrlIn):
             doc = await asyncio.to_thread(build_document, blocks, title or "Bài viết từ web")
             if not doc["paragraphs"]:
                 raise ExtractError("Không tìm thấy nội dung chữ trên trang này.")
-            meta = await asyncio.to_thread(_save_doc, doc, "trang-web.web")
+            meta = await asyncio.to_thread(_save_doc, doc, "trang-web.web", target_st)
             job["result"] = {"meta": meta, "doc": doc}
             job["status"], job["progress"], job["message"] = "done", 1.0, "Xong"
         except ExtractError as e:
@@ -300,27 +393,33 @@ class TextIn(BaseModel):
     text: str = Field(..., max_length=3_000_000)
 
 
-@app.post("/api/extract-text", dependencies=[Depends(require_auth)])
-async def extract_text(body: TextIn):
+@app.post("/api/extract-text")
+async def extract_text(body: TextIn, actor: dict = Depends(require_auth)):
     from .extract import text_to_blocks
 
     doc = build_document(text_to_blocks(body.text), body.title.strip() or "Văn bản dán")
     if not doc["paragraphs"]:
         raise HTTPException(400, "Không có nội dung để đọc")
-    meta = _save_doc(doc, "van-ban.text")
+    meta = _save_doc(doc, "van-ban.text", _store_for(actor))
     return {"meta": meta, "doc": doc}
 
 
-# ----------------------------------------------------------------------------- thư viện đồng bộ
-@app.get("/api/library", dependencies=[Depends(require_auth)])
-async def library_list():
-    return {"docs": store.list(), "persistent": store.persistent}
+# ----------------------------------------------------------------------------- thư viện đồng bộ (tách biệt theo từng tài khoản)
+@app.get("/api/library")
+async def library_list(actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"docs": [], "persistent": False, "mode": "guest"}
+    return {"docs": st.list(), "persistent": st.persistent, "mode": actor["role"]}
 
 
-@app.get("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
-async def library_get(doc_id: str):
-    content = await asyncio.to_thread(store.get_content, doc_id)
-    meta = store.get_meta(doc_id)
+@app.get("/api/library/{doc_id}")
+async def library_get(doc_id: str, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        raise HTTPException(404, "Tài liệu lưu riêng trên thiết bị này")
+    content = await asyncio.to_thread(st.get_content, doc_id)
+    meta = st.get_meta(doc_id)
     if content is None or meta is None:
         raise HTTPException(404, "Tài liệu không còn trên máy chủ")
     return {"meta": meta, "content": content}
@@ -343,17 +442,22 @@ class ProgressIn(BaseModel):
     updated: int | None = None
 
 
-@app.put("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
-async def library_update(doc_id: str, body: ProgressIn):
-    meta = store.update(doc_id, body.model_dump())
+@app.put("/api/library/{doc_id}")
+async def library_update(doc_id: str, body: ProgressIn, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"ok": True}
+    meta = st.update(doc_id, body.model_dump())
     if meta is None:
         raise HTTPException(404, "Tài liệu không còn trên máy chủ")
     return meta
 
 
-@app.delete("/api/library/{doc_id}", dependencies=[Depends(require_auth)])
-async def library_delete(doc_id: str):
-    store.delete(doc_id)
+@app.delete("/api/library/{doc_id}")
+async def library_delete(doc_id: str, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is not None:
+        st.delete(doc_id)
     return {"ok": True}
 
 
@@ -362,43 +466,54 @@ class ImportIn(BaseModel):
     content: dict
 
 
-@app.post("/api/library/import", dependencies=[Depends(require_auth)])
-async def library_import(body: ImportIn):
-    """Đưa tài liệu đang có sẵn trên thiết bị (từ trước khi có đồng bộ) lên máy chủ."""
+@app.post("/api/library/import")
+async def library_import(body: ImportIn, actor: dict = Depends(require_auth)):
+    """Đưa tài liệu đang có sẵn trên thiết bị lên không gian lưu trữ của chính tài khoản đó."""
+    st = _store_for(actor)
     m = body.meta
+    if st is None:
+        return m
     if not m.get("id") or not isinstance(body.content.get("paragraphs"), list):
         raise HTTPException(400, "Dữ liệu không hợp lệ")
-    if store.get_meta(m["id"]):
-        return store.get_meta(m["id"])
+    if st.get_meta(m["id"]):
+        return st.get_meta(m["id"])
     content = {"paragraphs": body.content["paragraphs"], "chapters": body.content.get("chapters", [])}
-    return await asyncio.to_thread(store.add, m, content)
+    return await asyncio.to_thread(st.add, m, content)
 
 
 class OrganizeIn(BaseModel):
     deduplicate: bool = False
 
 
-@app.post("/api/library/organize", dependencies=[Depends(require_auth)])
-async def library_organize(body: OrganizeIn):
-    """Chuẩn hóa kho sách khoa học: sửa bảng mã TCVN3/VNI, gom Bộ sách & thứ tự Tập, phân loại tủ và gộp bản trùng."""
-    return await asyncio.to_thread(store.organize_library, body.deduplicate)
+@app.post("/api/library/organize")
+async def library_organize(body: OrganizeIn, actor: dict = Depends(require_auth)):
+    """Chuẩn hóa kho sách khoa học của tài khoản hiện tại."""
+    st = _store_for(actor)
+    if st is None:
+        return {"total": 0, "repaired_encoding": 0, "recataloged": 0, "duplicates_found": 0, "duplicates_merged": 0, "docs": []}
+    return await asyncio.to_thread(st.organize_library, body.deduplicate)
 
 
 class PronounceIn(BaseModel):
     items: dict[str, str] = Field(default_factory=dict)
 
 
-@app.get("/api/pronounce", dependencies=[Depends(require_auth)])
-async def pronounce_get():
-    return {"items": store.get_pronounce()}
+@app.get("/api/pronounce")
+async def pronounce_get(actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    return {"items": st.get_pronounce() if st is not None else {}}
 
 
-@app.put("/api/pronounce", dependencies=[Depends(require_auth)])
-async def pronounce_put(body: PronounceIn):
+@app.put("/api/pronounce")
+async def pronounce_put(body: PronounceIn, actor: dict = Depends(require_auth)):
     if len(body.items) > 500:
         raise HTTPException(400, "Tối đa 500 mục từ điển riêng")
-    cleaned = await asyncio.to_thread(store.set_pronounce, body.items)
-    tts.clear_cache()
+    st = _store_for(actor)
+    if st is None:
+        return {"items": body.items}
+    cleaned = await asyncio.to_thread(st.set_pronounce, body.items)
+    if actor["role"] == "owner":
+        tts.clear_cache()
     return {"items": cleaned}
 
 
@@ -408,14 +523,20 @@ class StatsIn(BaseModel):
     goal_min: int | None = Field(default=None, ge=5, le=480)
 
 
-@app.get("/api/stats", dependencies=[Depends(require_auth)])
-async def stats_get():
-    return store.get_stats()
+@app.get("/api/stats")
+async def stats_get(actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"goal_min": 30, "days": {}}
+    return st.get_stats()
 
 
-@app.post("/api/stats", dependencies=[Depends(require_auth)])
-async def stats_post(body: StatsIn):
-    return await asyncio.to_thread(store.update_stats, body.day, body.add_sec, body.goal_min)
+@app.post("/api/stats")
+async def stats_post(body: StatsIn, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"goal_min": body.goal_min or 30, "days": {}}
+    return await asyncio.to_thread(st.update_stats, body.day, body.add_sec, body.goal_min)
 
 
 class SummarizeIn(BaseModel):
@@ -534,22 +655,29 @@ class AutoPolicySyncIn(BaseModel):
     max_items: int | None = Field(default=None, ge=1, le=10)
 
 
-@app.get("/api/auto-policy", dependencies=[Depends(require_auth)])
-async def get_auto_policy_api():
-    cfg = store.get_auto_policy()
+@app.get("/api/auto-policy")
+async def get_auto_policy_api(actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None or actor["role"] != "owner":
+        return {"enabled": False, "guest_or_space": True, "sources": ["party", "na", "gov"], "scope": "official", "interval_hours": 6, "auto_doc_count": 0, "running": False}
+    cfg = st.get_auto_policy()
     cfg["running"] = _AUTO_POLICY_RUNNING
     return cfg
 
 
-@app.put("/api/auto-policy", dependencies=[Depends(require_auth)])
-async def put_auto_policy_api(body: AutoPolicyPatchIn):
+@app.put("/api/auto-policy")
+async def put_auto_policy_api(body: AutoPolicyPatchIn, actor: dict = Depends(require_auth)):
+    if actor["role"] != "owner":
+        raise HTTPException(403, "Chế độ tự động cập nhật nền chỉ dành cho chủ sở hữu máy chủ; bạn có thể tải trực tiếp văn bản bên dưới.")
     cfg = await asyncio.to_thread(store.update_auto_policy, body.model_dump(exclude_none=True))
     cfg["running"] = _AUTO_POLICY_RUNNING
     return cfg
 
 
-@app.post("/api/auto-policy/sync", dependencies=[Depends(require_auth)])
-async def trigger_auto_policy_sync(body: AutoPolicySyncIn | None = None):
+@app.post("/api/auto-policy/sync")
+async def trigger_auto_policy_sync(body: AutoPolicySyncIn | None = None, actor: dict = Depends(require_auth)):
+    if actor["role"] != "owner":
+        raise HTTPException(403, "Hãy bấm trực tiếp nút 'Tải về kho sách & Nghe ngay' ở văn bản bạn muốn nghe bên dưới.")
     return await run_auto_policy_sync(body.max_items if body else None)
 
 
@@ -557,9 +685,12 @@ class LibSearchIn(BaseModel):
     q: str = Field(..., min_length=2, max_length=150)
 
 
-@app.post("/api/library/search", dependencies=[Depends(require_auth)])
-async def library_search_api(body: LibSearchIn):
-    hits = await asyncio.to_thread(store.search_all, body.q)
+@app.post("/api/library/search")
+async def library_search_api(body: LibSearchIn, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"results": []}
+    hits = await asyncio.to_thread(st.search_all, body.q)
     return {"results": hits}
 
 
@@ -568,11 +699,14 @@ class CompareIn(BaseModel):
     target_id: str
 
 
-@app.post("/api/library/compare", dependencies=[Depends(require_auth)])
-async def library_compare_api(body: CompareIn):
+@app.post("/api/library/compare")
+async def library_compare_api(body: CompareIn, actor: dict = Depends(require_auth)):
     if body.base_id == body.target_id:
         raise HTTPException(400, "Hãy chọn 2 tài liệu khác nhau để so sánh")
-    res = await asyncio.to_thread(store.compare_docs, body.base_id, body.target_id)
+    st = _store_for(actor)
+    if st is None:
+        raise HTTPException(400, "Chế độ lưu riêng trên thiết bị không lưu văn bản trên máy chủ")
+    res = await asyncio.to_thread(st.compare_docs, body.base_id, body.target_id)
     if res is None:
         raise HTTPException(404, "Không tìm thấy nội dung 1 trong 2 tài liệu trên máy chủ")
     return res
@@ -644,24 +778,34 @@ def urllib_parse_quote(s: str) -> str:
     return quote(s)
 
 
-def _share_sig(doc_id: str) -> str:
-    secret = (APP_PASSWORD or "nghe-tai-lieu-open").encode()
-    return hmac.new(secret, f"share-v1:{doc_id}".encode(), hashlib.sha256).hexdigest()[:20]
+def _share_sig(doc_id: str, space_uid: str = "owner") -> str:
+    secret = _secret_bytes()
+    payload = f"share-v1:{doc_id}" if space_uid == "owner" else f"share-v1:{space_uid}:{doc_id}"
+    return hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()[:20]
 
 
-@app.post("/api/share/{doc_id}", dependencies=[Depends(require_auth)])
-async def create_share_link(doc_id: str):
-    if not store.get_meta(doc_id):
+@app.post("/api/share/{doc_id}")
+async def create_share_link(doc_id: str, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        raise HTTPException(400, "Bạn đang ở chế độ lưu riêng trên thiết bị; hãy tạo Tài khoản riêng (miễn phí) trong Cài đặt để tạo link chia sẻ bài đọc.")
+    if not st.get_meta(doc_id):
         raise HTTPException(404, "Không tìm thấy tài liệu trên máy chủ")
-    return {"doc_id": doc_id, "sig": _share_sig(doc_id)}
+    uid = actor["uid"]
+    sig = _share_sig(doc_id, uid)
+    return {"doc_id": doc_id, "sig": sig if uid == "owner" else f"{uid}~{sig}"}
 
 
 @app.get("/api/share/{doc_id}")
 async def get_shared_doc(doc_id: str, s: str = ""):
-    if not s or not hmac.compare_digest(s, _share_sig(doc_id)):
+    uid, raw_sig = ("owner", s)
+    if "~" in s:
+        uid, raw_sig = s.split("~", 1)
+    if not raw_sig or not hmac.compare_digest(raw_sig, _share_sig(doc_id, uid)):
         raise HTTPException(403, "Đường link chia sẻ không hợp lệ hoặc đã hết hiệu lực")
-    meta = store.get_meta(doc_id)
-    content = await asyncio.to_thread(store.get_content, doc_id)
+    st = store if uid == "owner" else store.get_space(uid)
+    meta = st.get_meta(doc_id)
+    content = await asyncio.to_thread(st.get_content, doc_id)
     if not meta or not content:
         raise HTTPException(404, "Tài liệu không còn tồn tại")
     safe_meta = {k: meta.get(k) for k in ("id", "title", "ext", "chars", "segCount", "cat", "series", "vol", "code", "sub")}
@@ -670,7 +814,10 @@ async def get_shared_doc(doc_id: str, s: str = ""):
 
 @app.post("/api/share/{doc_id}/tts")
 async def shared_doc_tts(doc_id: str, body: TTSIn, s: str = ""):
-    if not s or not hmac.compare_digest(s, _share_sig(doc_id)):
+    uid, raw_sig = ("owner", s)
+    if "~" in s:
+        uid, raw_sig = s.split("~", 1)
+    if not raw_sig or not hmac.compare_digest(raw_sig, _share_sig(doc_id, uid)):
         raise HTTPException(403, "Đường link chia sẻ không hợp lệ")
     try:
         audio, engine, words = await tts.synthesize(
@@ -746,15 +893,15 @@ def _safe_name(s: str) -> str:
     return (s[:80] or "tai-lieu")
 
 
-@app.post("/api/export", dependencies=[Depends(require_auth)])
-async def export_mp3(body: ExportIn):
+@app.post("/api/export")
+async def export_mp3(body: ExportIn, actor: dict = Depends(require_auth)):
     texts = [t.strip() for t in body.texts if t and t.strip()]
     if not texts:
         raise HTTPException(400, "Không có nội dung")
     total_chars = sum(len(t) for t in texts)
     if total_chars > 2_500_000:
         raise HTTPException(413, "Nội dung quá dài để xuất 1 lần, hãy xuất theo từng chương.")
-    job = _new_job("export")
+    job = _new_job("export", uid=actor["uid"])
     out = WORK_DIR / f"{job['id']}.mp3"
     job["file"] = str(out)
     job["filename"] = _safe_name(body.title) + ".mp3"
@@ -803,10 +950,11 @@ async def export_mp3(body: ExportIn):
 
 @app.get("/api/export/{jid}/download")
 async def export_download(jid: str, t: str = ""):
-    if APP_PASSWORD and not hmac.compare_digest(t, _token_for(APP_PASSWORD)):
+    actor = _resolve_token(t)
+    if actor is None:
         raise HTTPException(401, "Cần đăng nhập")
     job = JOBS.get(jid)
-    if not job or job["status"] != "done" or not job.get("file") or not os.path.exists(job["file"]):
+    if not job or job.get("uid") != actor["uid"] or job["status"] != "done" or not job.get("file") or not os.path.exists(job["file"]):
         raise HTTPException(404, "File không còn, hãy xuất lại")
     return FileResponse(job["file"], media_type="audio/mpeg", filename=job["filename"])
 
