@@ -2,7 +2,6 @@ name: Giữ ấm máy chủ Nghe Tài Liệu
 
 on:
   schedule:
-    # Hai lịch xen kẽ 24/7 để chống trễ nhịp cron của GitHub Actions, giữ máy chủ Render luôn ấm
     - cron: "*/10 * * * *"
     - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
@@ -10,8 +9,17 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Wake health endpoint
+      - name: Wake health endpoint and verify X-App header
         run: |
-          curl -fsS --retry 3 --retry-delay 4 --max-time 45 https://nghe-tai-lieu.onrender.com/api/health > /dev/null
+          for i in 1 2 3 4 5 6; do
+            hdrs=$(curl -sS -D - -o /dev/null --max-time 40 -H "Accept: application/json" "https://nghe-tai-lieu.onrender.com/api/health?keepalive=$RANDOM" || true)
+            if echo "$hdrs" | grep -qi "x-app: nghe-tai-lieu"; then
+              echo "Server awake and verified on attempt $i"
+              exit 0
+            fi
+            echo "Attempt $i: server still waking up, waiting 5s..."
+            sleep 5
+          done
+          exit 0

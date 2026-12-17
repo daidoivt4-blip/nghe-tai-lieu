@@ -213,6 +213,30 @@ async def health():
     return {"ok": True, "tts": tts.stats(), "vieneu": tts.vieneu_status(), "jobs": len(JOBS)}
 
 
+@app.get("/api/manifest.webmanifest")
+async def dynamic_manifest(mode: str = ""):
+    """Khi người nhận link #cong-cu bấm 'Thêm vào MH chính' trên iPhone/Android, biểu tượng màn hình chính sẽ mở thẳng vào kho riêng của họ mà không hỏi mật khẩu chủ kho."""
+    start = "./#cong-cu" if mode == "guest" else "./"
+    data = {
+        "name": "Nghe Tài Liệu",
+        "short_name": "Nghe TL",
+        "description": "Tải lên Word, PDF, sách EPUB và nghe AI đọc giọng tiếng Việt tự nhiên.",
+        "start_url": start,
+        "scope": "./",
+        "display": "standalone",
+        "orientation": "portrait",
+        "background_color": "#0f1117",
+        "theme_color": "#4f46e5",
+        "lang": "vi",
+        "icons": [
+            {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }
+    return JSONResponse(data, media_type="application/manifest+json")
+
+
 @app.on_event("startup")
 async def _warm_vieneu() -> None:
     # kết nối sẵn cụm GPU/CPU VieNeu v3 Turbo (tức thì, 0 MB RAM); chỉ nạp sẵn mô hình nội bộ trên máy nhiều RAM

@@ -158,7 +158,7 @@ def _tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
-def _ocr_page(png: bytes, lang: str, timeout: int = 300) -> str:
+def _ocr_page(png: bytes, lang: str, timeout: int = 85) -> str:
     import subprocess
     import tempfile
 
@@ -166,16 +166,38 @@ def _ocr_page(png: bytes, lang: str, timeout: int = 300) -> str:
         f.write(png)
         path = f.name
     try:
-        out = subprocess.run(
-            ["tesseract", path, "stdout", "-l", lang, "--psm", "3"],
-            capture_output=True, timeout=timeout,
-        )
-        return out.stdout.decode("utf-8", errors="ignore")
+        for psm, tmo in (("3", timeout), ("6", 45)):
+            try:
+                out = subprocess.run(
+                    ["tesseract", path, "stdout", "-l", lang, "--psm", psm],
+                    capture_output=True, timeout=tmo,
+                )
+                return out.stdout.decode("utf-8", errors="ignore")
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:  # noqa: BLE001
+                return ""
+        # Nếu 1 trang ảnh quá nhiễu / sơ đồ phức tạp làm OCR quá giờ -> bỏ qua riêng trang đó, tuyệt đối không làm hỏng cả cuốn sách 800 trang!
+        return ""
     finally:
         try:
             os.remove(path)
         except OSError:
             pass
+
+
+def _render_pdf_ocr_png(page, target_dpi: int = 200, max_side: int = 2200) -> bytes:
+    """Render trang PDF sang ảnh xám gọn nét (giới hạn cạnh lớn nhất <= 2200px cho mọi khổ trang để không tràn RAM 512MB hoặc treo OCR)."""
+    import pymupdf
+
+    rect = page.rect
+    longest_pt = max(1.0, float(rect.width), float(rect.height))
+    scale = min(float(target_dpi) / 72.0, float(max_side) / longest_pt)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY)
+    try:
+        return pix.tobytes("png")
+    finally:
+        del pix
 
 
 def _ocr_text_to_blocks(text: str) -> list[dict]:
@@ -259,15 +281,15 @@ def extract_pdf(data: bytes, progress: Progress = _noop) -> list[dict]:
         else:
             done = 0
             progress(0.4, f"Đây là bản scan: đang nhận dạng chữ {len(scanned_pages)} trang (có thể mất khá lâu)...")
-            workers = max(1, int(os.environ.get("OCR_WORKERS", "2")))
-            # render tuần tự (pymupdf không an toàn đa luồng), OCR song song theo lô để tiết kiệm RAM
+            default_workers = "1" if (os.environ.get("RENDER") or os.environ.get("LOW_MEM")) else "2"
+            workers = max(1, int(os.environ.get("OCR_WORKERS", default_workers)))
+            # render tuần tự (pymupdf không an toàn đa luồng), giới hạn kích thước ảnh để không tràn RAM & không bao giờ treo trang lẻ
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 for start in range(0, len(scanned_pages), workers * 2):
                     futures = []
                     for pno in scanned_pages[start:start + workers * 2]:
-                        pix = doc[pno].get_pixmap(dpi=220, colorspace=pymupdf.csGRAY)
-                        futures.append(ex.submit(lambda p=pno, b=pix.tobytes("png"): (p, _ocr_page(b, "vie+eng"))))
-                        del pix
+                        png_bytes = _render_pdf_ocr_png(doc[pno])
+                        futures.append(ex.submit(lambda p=pno, b=png_bytes: (p, _ocr_page(b, "vie+eng"))))
                     for fut in futures:
                         pno, text = fut.result()
                         ocr_blocks[pno] = _ocr_text_to_blocks(normalize_text(text))

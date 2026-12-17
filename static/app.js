@@ -129,7 +129,7 @@ const API = {
       toast('⏳ Đang kết nối lại máy chủ giọng đọc (~vài giây), ứng dụng sẽ tự động đọc tiếp...', 5500);
     }
     this._wakePromise = (async () => {
-      const deadline = Date.now() + 45000;
+      const deadline = Date.now() + 90000;
       while (Date.now() < deadline) {
         try {
           const r = await fetch('/api/health?wake=' + Date.now(), { cache: 'no-store' });
@@ -183,12 +183,17 @@ const API = {
 };
 
 async function pollJob(id, onProgress) {
+  if (!id) throw new Error('Máy chủ đang khởi động lại, vui lòng thử lại sau vài giây');
   let fails = 0;
   for (;;) {
     await sleep(900);
     let j;
     try { j = await API.json(`/api/jobs/${id}`); fails = 0; }
-    catch (e) { if (++fails > 5 || /tìm thấy/.test(e.message)) throw e; continue; }
+    catch (e) {
+      if (/tìm thấy/.test(e.message) || ++fails > 14) throw e;
+      await sleep(1200);
+      continue;
+    }
     onProgress && onProgress(j);
     if (j.status === 'done') return j;
     if (j.status === 'error') throw new Error(j.error || 'Có lỗi xảy ra');
@@ -372,6 +377,13 @@ const Sheet = {
 $('#sheet-close').onclick = () => Sheet.close();
 $('#sheet-backdrop').onclick = () => Sheet.close();
 
+function syncManifestForRole() {
+  const link = document.querySelector('link[rel="manifest"]');
+  if (!link) return;
+  const href = API.role === 'guest' ? '/api/manifest.webmanifest?mode=guest' : 'manifest.webmanifest';
+  if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+}
+
 /* ------------------------------------------------------------- login & quản lý phiên tách biệt */
 async function setAuthSession(r) {
   if (typeof Offline !== 'undefined' && Offline.job) Offline.cancel();
@@ -389,9 +401,11 @@ async function setAuthSession(r) {
   localStorage.setItem('nt_uid', API.uid);
   localStorage.setItem('nt_role', API.role);
   localStorage.setItem('nt_uname', API.userName);
+  syncManifestForRole();
 
   try { await DB.open(API.uid); } catch (_) { /* */ }
   if (typeof Stats !== 'undefined' && Stats.loadLocal) Stats.loadLocal();
+  if (typeof Pronounce !== 'undefined' && Pronounce.loadLocal) Pronounce.loadLocal();
 }
 
 function clearAuthSession() {
@@ -410,6 +424,8 @@ function clearAuthSession() {
   localStorage.removeItem('nt_uid');
   localStorage.removeItem('nt_role');
   localStorage.removeItem('nt_uname');
+  syncManifestForRole();
+  if (typeof Pronounce !== 'undefined' && Pronounce.loadLocal) Pronounce.loadLocal();
 }
 
 function showLogin() {
@@ -1218,29 +1234,48 @@ function uploadFile(file) {
   if (file.size > maxMb * 1048576) { fail(`File quá lớn (tối đa ${maxMb} MB)`); return Promise.resolve(); }
 
   return new Promise((resolve) => {
-    const fd = new FormData(); fd.append('file', file, file.name);
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/extract');
-    if (API.token) xhr.setRequestHeader('X-Token', API.token);
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) setP(e.loaded / e.total * 0.3, `Đang tải lên ${Math.round(e.loaded / e.total * 100)}%...`); };
-    xhr.onerror = () => { fail('Mất kết nối mạng khi tải lên. Hãy thử lại.'); resolve(); };
-    xhr.onload = async () => {
-      if (xhr.status === 401) { card.remove(); showLogin(); return resolve(); }
-      let data = {};
-      try { data = JSON.parse(xhr.responseText); } catch (_) { /* */ }
-      if (xhr.status !== 200) { fail(data.detail || `Lỗi máy chủ (${xhr.status})`); return resolve(); }
-      try {
-        setP(0.3, 'Đang phân tích nội dung...');
-        const job = await pollJob(data.job_id, (j) => setP(0.3 + j.progress * 0.7, j.message));
-        setP(1, 'Đang lưu vào thư viện...');
-        const id = await Library.saveFromServer(job.result.meta, job.result.doc);
-        card.remove();
-        await Library.render();
-        toast(`Đã thêm "${job.result.meta.title}"`);
-        resolve(id);
-      } catch (e) { fail(e.message); resolve(); }
+    let retriedWake = false;
+    const sendOnce = () => {
+      const fd = new FormData(); fd.append('file', file, file.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/extract');
+      if (API.token) xhr.setRequestHeader('X-Token', API.token);
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) setP(e.loaded / e.total * 0.3, `Đang tải lên ${Math.round(e.loaded / e.total * 100)}%...`); };
+      xhr.onerror = async () => {
+        if (!retriedWake && navigator.onLine) {
+          retriedWake = true;
+          setP(0.05, '⏳ Đang đánh thức máy chủ rồi tự tải lên lại...');
+          if (await API.waitWake()) return sendOnce();
+        }
+        fail('Mất kết nối mạng khi tải lên. Hãy thử lại.');
+        resolve();
+      };
+      xhr.onload = async () => {
+        if (xhr.status === 401) { card.remove(); showLogin(); return resolve(); }
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (_) { /* */ }
+        const isReal = xhr.getResponseHeader('X-App') === 'nghe-tai-lieu';
+        if (!retriedWake && ([502, 503, 504].includes(xhr.status) || !isReal || (xhr.status === 200 && !data.job_id))) {
+          retriedWake = true;
+          setP(0.08, '⏳ Máy chủ đang thức dậy (~vài giây), sẽ tự động xử lý file ngay...');
+          if (await API.waitWake()) return sendOnce();
+        }
+        if (xhr.status !== 200 || !data.job_id) { fail(data.detail || `Lỗi máy chủ (${xhr.status})`); return resolve(); }
+        API._lastWarm = Date.now();
+        try {
+          setP(0.3, 'Đang phân tích nội dung...');
+          const job = await pollJob(data.job_id, (j) => setP(0.3 + j.progress * 0.7, j.message));
+          setP(1, 'Đang lưu vào thư viện...');
+          const id = await Library.saveFromServer(job.result.meta, job.result.doc);
+          card.remove();
+          await Library.render();
+          toast(`Đã thêm "${job.result.meta.title}"`);
+          resolve(id);
+        } catch (e) { fail(e.message); resolve(); }
+      };
+      xhr.send(fd);
     };
-    xhr.send(fd);
+    sendOnce();
   });
 }
 async function handleFiles(files) {
@@ -1340,7 +1375,7 @@ const Offline = {
           let rec = null;
           for (let a = 0; a < 4 && !rec && !job.cancelled; a++) {
             try {
-              const res = await API.req('/api/tts', { json: { text: segs[i].t, voice, fallback: a >= 3 } });
+              const res = await API.req('/api/tts', { json: { text: Pronounce.apply(segs[i].t), voice, fallback: a >= 3 } });
               rec = { blob: await res.blob(), words: parseWords(res) };
             } catch (e) {
               if (/đăng nhập/i.test(e.message)) throw e;
@@ -1729,7 +1764,7 @@ const P = {
           const ttsUrl = Reader.shareSig
             ? `/api/share/${encodeURIComponent(docId)}/tts?s=${encodeURIComponent(Reader.shareSig)}`
             : '/api/tts';
-          const res = await API.req(ttsUrl, { json: { text: this.segs[i].t, voice, tone, fallback }, noAuthRedirect: !!Reader.shareSig });
+          const res = await API.req(ttsUrl, { json: { text: Pronounce.apply(this.segs[i].t), voice, tone, fallback }, noAuthRedirect: !!Reader.shareSig });
           const engine = res.headers.get('X-Engine');
           const nonMs = engine === 'google' || (!voice.startsWith('vn:') && (engine === 'vieneu' || engine === 'vieneu-turbo'));
           if (nonMs) this.msDownAt = Date.now();
@@ -1767,7 +1802,7 @@ const P = {
     if (!this.playing || !this.segs.length || isDevice()) return;
     const isVn = (S.voice || '').startsWith('vn:');
     const msDown = !isVn && (Date.now() - (this.msDownAt || 0) < 5 * 60000);
-    const maxWorkers = (isVn || msDown) ? 4 : 1;
+    const maxWorkers = (isVn || msDown) ? 4 : 2;
     // nếu người dùng vừa nhảy sang chương khác xa vị trí cũ -> mở thế hệ tải mới ngay lập tức
     if (this._pfBase === undefined || i < this._pfBase || i > this._pfBase + 14) {
       this._pfGen = (this._pfGen || 0) + 1;
@@ -1793,15 +1828,17 @@ const P = {
     const pump = async () => {
       this._pfGenActive++;
       this._pfTotal++;
+      let errStreak = 0;
       try {
         while (this.playing && this.segs.length && !isDevice() && myGen === this._pfGen) {
           const next = pickNext();
           if (next < 0) break;
           try {
             await this.fetchAudio(next);
+            errStreak = 0;
           } catch (_) {
-            await sleep(1000);
-            break;
+            if (++errStreak >= 3) break;
+            await sleep(750 * errStreak);
           }
         }
       } finally {
@@ -1892,6 +1929,10 @@ const P = {
   onTime(skipDone) {
     if (this.playing) API.keepWarm(); // luồng phần cứng âm thanh luôn chạy kể cả khi khóa màn hình iPhone -> giữ máy chủ không bao giờ ngủ khi đang nghe
     if (!this.chunkActive()) return;
+    if (this.playing && (this._pfGenActive || 0) === 0 && Date.now() - (this._lastPfKick || 0) > 4000) {
+      this._lastPfKick = Date.now();
+      this.prefetch(this.cur);
+    }
     const c = this.chunk, idx = this.chunkIndexAt(audio.currentTime), seg = c.segs[idx];
     if (seg === undefined || seg === this.cur) return;
     const prev = this.cur, prevIdx = c.idxOf.get(prev);
@@ -1989,10 +2030,10 @@ const P = {
     const idx = [];
     for (let j = i; j < Math.min(this.segs.length, i + 12); j++) if (!this.spoken.has(j)) idx.push(j);
     try {
-      const r = await API.json('/api/speechtext', { json: { texts: idx.map((j) => this.segs[j].t), voice: Device.get(S.voice)?.lang || 'vi-VN' } });
-      idx.forEach((j, k) => this.spoken.set(j, r.texts[k] || this.segs[j].t));
+      const r = await API.json('/api/speechtext', { json: { texts: idx.map((j) => Pronounce.apply(this.segs[j].t)), voice: Device.get(S.voice)?.lang || 'vi-VN' } });
+      idx.forEach((j, k) => this.spoken.set(j, r.texts[k] || Pronounce.apply(this.segs[j].t)));
     } catch (_) { /* không có mạng: đọc nguyên văn */ }
-    return this.spoken.get(i) || this.segs[i].t;
+    return this.spoken.get(i) || Pronounce.apply(this.segs[i].t);
   },
   async playDevice(i, my) {
     const v = Device.get(S.voice);
@@ -2933,14 +2974,43 @@ const Bookmarks = {
 };
 $('#rd-bm').onclick = () => Bookmarks.open();
 
-/* ---------- từ điển viết tắt & phát âm riêng ---------- */
+/* ---------- từ điển viết tắt & phát âm riêng (cách ly theo từng kho người dùng) ---------- */
 const Pronounce = {
   items: {},
-  async open() {
+  _re: null,
+  storageKey() { return (!API.uid || API.uid === 'owner') ? 'nt_pronounce' : ('nt_pronounce_' + API.uid); },
+  _rebuild() {
+    const keys = Object.keys(this.items || {}).filter(Boolean).sort((a, b) => b.length - a.length);
+    if (!keys.length) { this._re = null; return; }
+    const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    this._re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${keys.map(escRe).join('|')})(?![\\p{L}\\p{N}])`, 'gu');
+  },
+  loadLocal() {
+    try { this.items = JSON.parse(localStorage.getItem(this.storageKey()) || '{}') || {}; }
+    catch (_) { this.items = {}; }
+    this._rebuild();
+  },
+  saveLocal() {
+    localStorage.setItem(this.storageKey(), JSON.stringify(this.items || {}));
+    this._rebuild();
+  },
+  apply(text) {
+    if (!this._re || !text) return text;
+    return String(text).replace(this._re, (m) => this.items[m] ?? m);
+  },
+  async pull() {
+    this.loadLocal();
+    if (API.role === 'guest') return;
     try {
-      const r = await API.json('/api/pronounce');
-      this.items = r.items || {};
-    } catch (_) { /* dùng bản nhớ tạm */ }
+      const r = await API.json('/api/pronounce', { noAuthRedirect: true });
+      if (r && r.items && typeof r.items === 'object') {
+        this.items = Object.assign({}, this.items, r.items);
+        this.saveLocal();
+      }
+    } catch (_) { /* */ }
+  },
+  async open() {
+    await this.pull();
     const renderRows = () => {
       const entries = Object.entries(this.items);
       if (!entries.length) return '<p class="note">Chưa có mục riêng nào (hệ thống đã tích hợp sẵn hơn 145 chữ viết tắt pháp luật, kinh tế, quân sự phổ biến).</p>';
@@ -2948,7 +3018,7 @@ const Pronounce = {
         <button class="q-clear" data-dict-del="${esc(k)}" title="Xoá">✕</button></div>`).join('');
     };
     const body = Sheet.open('Từ điển phát âm riêng', `
-      <p class="note">Thêm chữ viết tắt, tên đơn vị hoặc thuật ngữ riêng để AI luôn đọc đúng ý bạn trên mọi thiết bị.</p>
+      <p class="note">Thêm chữ viết tắt, tên đơn vị hoặc thuật ngữ riêng để AI luôn đọc đúng ý bạn.</p>
       <div class="field">
         <div class="row-btns">
           <input type="text" id="dc-k" placeholder="Viết tắt (VD: BĐS)" maxlength="60" style="flex:1">
@@ -2959,8 +3029,14 @@ const Pronounce = {
       <div class="vgroup">Các mục bạn đã thêm</div>
       <div id="dc-list">${renderRows()}</div>`);
     const persist = async () => {
-      const r = await API.json('/api/pronounce', { method: 'PUT', json: { items: this.items } });
-      this.items = r.items || {};
+      this.saveLocal();
+      if (API.role !== 'guest') {
+        try {
+          const r = await API.json('/api/pronounce', { method: 'PUT', json: { items: this.items } });
+          this.items = r.items || this.items;
+          this.saveLocal();
+        } catch (_) { /* giữ bản lưu trên máy */ }
+      }
       P.clearCache(); P.spoken = new Map();
       body.querySelector('#dc-list').innerHTML = renderRows();
     };
@@ -3054,7 +3130,7 @@ async function previewVoice(id) {
     else previewAudio.pause();
     try { previewAudio.src = SILENT_URL; const p = previewAudio.play(); p && p.catch(() => {}); } catch (_) { /* */ }
     toast(`Đang tạo giọng mẫu ${v.name.split(' (')[0]}...`, 2500);
-    const res = await API.req('/api/tts', { json: { text, voice: id, fallback: !id.startsWith('vn:') } });
+    const res = await API.req('/api/tts', { json: { text, voice: id, fallback: true } });
     const url = URL.createObjectURL(await res.blob());
     previewAudio.src = url;
     await previewAudio.play();
@@ -3376,7 +3452,7 @@ const Exporter = {
       const texts = [], voices = []; let buf = '', curV = '';
       for (let i = o.a; i <= o.b; i++) {
         if (!S.readFootnotes && P.isFootnote(i)) continue;
-        const t = P.segs[i].t;
+        const t = Pronounce.apply(P.segs[i].t);
         const v = (S.dualVoice && P.paraKinds[P.segs[i].p] === 'h') ? P.headingVoice() : serverVoice();
         if (buf && (v !== curV || buf.length + t.length > 1500)) { texts.push(buf); voices.push(curV); buf = ''; }
         curV = v;
@@ -4418,6 +4494,8 @@ $('#lib-settings').onclick = async () => {
 
 /* ============================================================= BOOT */
 (async function boot() {
+  syncManifestForRole();
+  Pronounce.loadLocal();
   try { await DB.open(API.uid); } catch (e) { toast('Trình duyệt không cho lưu dữ liệu (chế độ ẩn danh?)', 6000); }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (_) { /* */ }
   const cachedCfg = JSON.parse(localStorage.getItem('nt_config') || 'null');
@@ -4482,14 +4560,26 @@ $('#lib-settings').onclick = async () => {
     }
     if (activeOwner) {
       history.replaceState(null, '', location.pathname);
-      Stats.pull();
+      Stats.pull(); Pronounce.pull();
       await Library.show();
       ToolShare.open();
       toast('🎁 Đây là link gửi công cụ — khi người khác mở sẽ vào kho trống độc lập 100%', 5200);
       return;
     }
+    // Nếu thiết bị người nhận đã có sẵn phiên guest từ lần trước -> mở kho sách tức thì (~0,02s) kể cả khi máy chủ đang thức dậy!
+    if (API.token && API.role === 'guest') {
+      history.replaceState(null, '', location.pathname);
+      await Library.show();
+      cfgPromise.then(() => API.json('/api/guest', { method: 'POST', noAuthRedirect: true }))
+        .then((r) => { if (r?.token && API.role === 'guest') { API.token = r.token; localStorage.setItem('nt_token', r.token); } })
+        .catch(() => {});
+      return;
+    }
     try {
-      if (!gotFreshCfg) await cfgPromise;
+      if (!gotFreshCfg) {
+        toast('⏳ Đang mở kho nghe tài liệu riêng cho bạn (~vài giây)...', 6000);
+        await cfgPromise;
+      }
       const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
       await setAuthSession(r);
       history.replaceState(null, '', location.pathname);
@@ -4518,6 +4608,7 @@ $('#lib-settings').onclick = async () => {
     return Reader.open(m[1]);
   }
   Stats.pull();
+  Pronounce.pull();
   await Library.show();
 })();
 
