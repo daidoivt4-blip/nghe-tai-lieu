@@ -815,6 +815,8 @@ async def export_download(jid: str, t: str = ""):
 @app.middleware("http")
 async def no_cache_shell(request: Request, call_next):
     resp = await call_next(request)
+    # Gắn chữ ký xác thực ứng dụng để Service Worker và trình duyệt phân biệt với trang chờ "WELCOME TO RENDER" khi máy chủ đang thức dậy
+    resp.headers["X-App"] = "nghe-tai-lieu"
     p = request.url.path
     if p == "/" or p.endswith((".html", ".js", ".css", ".webmanifest")):
         resp.headers["Cache-Control"] = "no-cache"
@@ -823,7 +825,7 @@ async def no_cache_shell(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 async def http_exc(_req: Request, exc: HTTPException):
-    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers={"X-App": "nghe-tai-lieu"})
 
 
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

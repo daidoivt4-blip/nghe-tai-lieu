@@ -2,8 +2,9 @@ name: Giữ ấm máy chủ Nghe Tài Liệu
 
 on:
   schedule:
-    # Gọi kiểm tra sức khoẻ định kỳ để máy chủ Render miễn phí luôn sẵn sàng (5h sáng - 24h đêm giờ Việt Nam)
-    - cron: "*/13 0-17,22-23 * * *"
+    # Hai lịch xen kẽ 24/7 để chống trễ nhịp cron của GitHub Actions, giữ máy chủ Render luôn ấm
+    - cron: "*/10 * * * *"
+    - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -13,4 +14,4 @@ jobs:
     steps:
       - name: Wake health endpoint
         run: |
-          curl -fsS --retry 2 --retry-delay 5 --max-time 45 https://nghe-tai-lieu.onrender.com/api/health > /dev/null
+          curl -fsS --retry 3 --retry-delay 4 --max-time 45 https://nghe-tai-lieu.onrender.com/api/health > /dev/null

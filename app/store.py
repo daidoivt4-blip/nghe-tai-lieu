@@ -185,18 +185,26 @@ class Store:
 
     # ------------------------------------------------------------------ khởi động
     def init(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
         self.docs_dir.mkdir(parents=True, exist_ok=True)
         if GH_TOKEN and GH_REPO:
             gh = _GitHubBackend(GH_TOKEN, GH_REPO)
             try:
-                st, _ = gh._req("GET", "")
-                if st in (200, 404):  # 404 = kho rỗng
-                    gh.download("library.json", self.lib_path)
-                    gh.download("settings.json", self.settings_path)
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    f_lib = ex.submit(gh.download, "library.json", self.lib_path)
+                    f_set = ex.submit(gh.download, "settings.json", self.settings_path)
+                    ok_lib, ok_set = f_lib.result(), f_set.result()
+                if ok_lib or ok_set:
                     self.gh, self.remote_ok = gh, True
                     log.info("Đã kết nối kho GitHub %s", GH_REPO)
                 else:
-                    log.error("Không truy cập được kho GitHub %s (mã %s)", GH_REPO, st)
+                    st, _ = gh._req("GET", "")
+                    if st in (200, 404):
+                        self.gh, self.remote_ok = gh, True
+                        log.info("Đã kết nối kho GitHub rỗng %s", GH_REPO)
+                    else:
+                        log.error("Không truy cập được kho GitHub %s (mã %s)", GH_REPO, st)
             except Exception as e:  # noqa: BLE001
                 log.error("Lỗi kết nối GitHub: %s", e)
         if HF_TOKEN and HF_DATASET and not self.remote_ok:
@@ -216,8 +224,9 @@ class Store:
                 for d in data.get("docs", []):
                     if "id" not in d:
                         continue
-                    if not d.get("cat"):
-                        d["cat"] = auto_category(d.get("title", ""), d.get("ext", ""), int(d.get("chars") or 0))
+                    if not d.get("cat") or not d.get("sub"):
+                        # Biên mục tức thì trên metadata trong RAM (<0,1ms), KHÔNG tải các file .json.gz lớn khi khởi động
+                        d = catalog.catalog_document(d, content=None, auto_retitle=False)
                     d["fav"] = bool(d.get("fav", False))
                     d["bookmarks"] = _clean_bookmarks(d.get("bookmarks"))
                     self.library[d["id"]] = d
@@ -229,17 +238,6 @@ class Store:
             except Exception as e:  # noqa: BLE001
                 log.error("settings.json lỗi: %s", e)
         speechnorm.set_custom_abbr(self.settings.get("custom_abbr") or {})
-        if self.library and any(not d.get("sub") for d in self.library.values()):
-            try:
-                res = self.organize_library(deduplicate=False)
-                if res["repaired_encoding"] or res["recataloged"]:
-                    log.info(
-                        "Tự động chuẩn hóa kho sách: %d sửa bảng mã, %d biên mục khoa học",
-                        res["repaired_encoding"],
-                        res["recataloged"],
-                    )
-            except Exception as e:  # noqa: BLE001
-                log.warning("Chuẩn hóa kho sách khi khởi động lỗi: %s", e)
         log.info("Thư viện: %d tài liệu (%s)", len(self.library), DATA_DIR)
 
     @property

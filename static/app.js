@@ -108,17 +108,71 @@ applyTheme();
 let CONFIG = { voices: [], password_required: false, default_voice: 'vi-VN-HoaiMyNeural' };
 const API = {
   token: localStorage.getItem('nt_token') || '',
+  _lastWarm: Date.now(),
+  _wakePromise: null,
+  _wakeNotified: 0,
+  keepWarm(force = false) {
+    if (!navigator.onLine) return;
+    const now = Date.now();
+    // Giữ máy chủ luôn ấm mỗi 3,5 phút (nhỏ hơn ngưỡng 15 phút ngủ của Render), kể cả khi điện thoại khóa màn hình đang phát âm thanh
+    if (!force && now - this._lastWarm < 210000) return;
+    this._lastWarm = now;
+    fetch('/api/health?t=' + now, { cache: 'no-store', keepalive: true }).catch(() => {});
+  },
+  waitWake() {
+    if (this._wakePromise) return this._wakePromise;
+    if (Date.now() - this._wakeNotified > 25000) {
+      this._wakeNotified = Date.now();
+      toast('⏳ Đang kết nối lại máy chủ giọng đọc (~vài giây), ứng dụng sẽ tự động đọc tiếp...', 5500);
+    }
+    this._wakePromise = (async () => {
+      const deadline = Date.now() + 45000;
+      while (Date.now() < deadline) {
+        try {
+          const r = await fetch('/api/health?wake=' + Date.now(), { cache: 'no-store' });
+          if (r.ok && r.headers.get('X-App') === 'nghe-tai-lieu') {
+            this._lastWarm = Date.now();
+            return true;
+          }
+        } catch (_) { /* chờ máy chủ thức dậy */ }
+        await sleep(2000);
+      }
+      return false;
+    })().finally(() => { this._wakePromise = null; });
+    return this._wakePromise;
+  },
   async req(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     if (this.token) headers['X-Token'] = this.token;
     let body = opts.body;
     if (opts.json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.json); }
-    const res = await fetch(path, { method: opts.method || (body ? 'POST' : 'GET'), headers, body, signal: opts.signal });
+    const doFetch = () => fetch(path, { method: opts.method || (body ? 'POST' : 'GET'), headers, body, signal: opts.signal });
+
+    let res;
+    try {
+      res = await doFetch();
+    } catch (e) {
+      if (e?.name === 'AbortError' || !navigator.onLine) throw e;
+      if (await this.waitWake()) res = await doFetch();
+      else throw e;
+    }
+
+    // Nếu Render đang thức dậy và trả về trang chờ HTML "WELCOME TO RENDER" (không có header X-App) hoặc 502/503/504 -> tự đợi máy chủ sẵn sàng rồi gọi lại!
+    if ([502, 503, 504].includes(res.status) || (res.headers.get('X-App') !== 'nghe-tai-lieu' && res.status !== 401)) {
+      if (navigator.onLine && await this.waitWake()) {
+        res = await doFetch();
+      }
+    }
+
+    this._lastWarm = Date.now();
     if (res.status === 401 && !opts.noAuthRedirect) { showLogin(); throw new Error('Cần đăng nhập'); }
     if (!res.ok) {
       let msg = `Lỗi máy chủ (${res.status})`;
       try { msg = (await res.json()).detail || msg; } catch (_) { /* */ }
       throw new Error(msg);
+    }
+    if (res.headers.get('X-App') !== 'nghe-tai-lieu') {
+      throw new Error('Máy chủ đang khởi động lại, vui lòng thử lại sau vài giây');
     }
     return res;
   },
@@ -1685,6 +1739,7 @@ const P = {
   },
   /** Gọi khi thời gian phát thay đổi: cập nhật câu đang đọc, xử lý chế độ dừng / lặp / hẹn giờ. */
   onTime(skipDone) {
+    if (this.playing) API.keepWarm(); // luồng phần cứng âm thanh luôn chạy kể cả khi khóa màn hình iPhone -> giữ máy chủ không bao giờ ngủ khi đang nghe
     if (!this.chunkActive()) return;
     const c = this.chunk, idx = this.chunkIndexAt(audio.currentTime), seg = c.segs[idx];
     if (seg === undefined || seg === this.cur) return;
@@ -2440,6 +2495,7 @@ seek.addEventListener('change', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { Reader.savePos(true); Stats.flush(); Sync.flush(true); return; }
+  API.keepWarm(true); // mở khóa màn hình -> đánh thức / giữ ấm máy chủ ngay lập tức
   if (P.follow && UI.activeEl && !$('#view-reader').hidden) UI.scrollTo(UI.activeEl);
   if (P.playing) { UI.wordify(P.cur); UI.startKaraoke(); P.prefetch(P.cur); }
   if (!$('#view-library').hidden) Sync.pull().then((ok) => ok && Library.render());
@@ -4059,10 +4115,10 @@ $('#lib-settings').onclick = async () => {
   await Library.show();
 })();
 
-// Giữ kết nối máy chủ Cloud luôn ấm khi ứng dụng đang mở
+// Giữ kết nối máy chủ Cloud luôn ấm mỗi 3,5 phút khi ứng dụng đang mở hoặc đang phát âm thanh nền (kể cả khi khóa màn hình iPhone)
 setInterval(() => {
-  if (!document.hidden && navigator.onLine) fetch('/api/health', { cache: 'no-store' }).catch(() => {});
-}, 10 * 60000);
+  if ((!document.hidden || P.playing) && navigator.onLine) API.keepWarm();
+}, 210000);
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
