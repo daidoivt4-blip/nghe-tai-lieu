@@ -116,7 +116,7 @@ class _GitHubBackend:
 META_FIELDS = (
     "id", "title", "ext", "added", "chars", "segCount", "pos", "finished",
     "updated", "opened", "cat", "cat_manual", "fav", "bookmarks",
-    "series", "series_manual", "vol", "code", "sub", "cver",
+    "series", "series_manual", "vol", "code", "sub", "dtype", "cver",
     "auto_added", "issuer", "src_url",
 )
 
@@ -267,7 +267,7 @@ class Store:
                 for d in data.get("docs", []):
                     if "id" not in d:
                         continue
-                    if not d.get("cat") or not d.get("sub"):
+                    if not d.get("cat") or not d.get("sub") or not d.get("dtype"):
                         d = catalog.catalog_document(d, content=None, auto_retitle=False)
                     d["fav"] = bool(d.get("fav", False))
                     d["bookmarks"] = _clean_bookmarks(d.get("bookmarks"))
@@ -424,7 +424,7 @@ class Store:
             upd = int(fields.get("updated") or time.time() * 1000)
             if upd < (meta.get("updated") or 0):
                 return meta  # dữ liệu cũ hơn -> bỏ qua (thiết bị khác đã cập nhật mới hơn)
-            for k in ("pos", "finished", "opened", "title", "cat", "fav", "sub", "code"):
+            for k in ("pos", "finished", "opened", "title", "cat", "fav", "sub", "code", "dtype"):
                 if k in fields and fields[k] is not None:
                     meta[k] = fields[k]
             if "cat_manual" in fields and fields["cat_manual"] is not None:
@@ -482,7 +482,7 @@ class Store:
 
             meta_changed = any(
                 new_meta.get(k) != meta.get(k)
-                for k in ("title", "cat", "series", "vol", "code", "sub", "chars", "segCount", "cver")
+                for k in ("title", "cat", "series", "vol", "code", "sub", "dtype", "chars", "segCount", "cver")
             )
             if did_repair or meta_changed:
                 if meta_changed:
@@ -649,6 +649,8 @@ class Store:
             cfg = self.settings.get("auto_policy") or {}
             if url and url in (cfg.get("seen_urls") or []):
                 return True
+            if code_up and len(code_up) >= 5 and code_up in (cfg.get("dismissed_codes") or []):
+                return True
             for d in self.library.values():
                 if url and d.get("src_url") == url:
                     return True
@@ -798,19 +800,101 @@ class Store:
             "spoken_text": " ".join(spoken),
         }
 
+    def _remember_dismissed_policy(self, meta: dict) -> bool:
+        """Ghi nhớ văn bản tự động cập nhật đã bị người dùng xoá để tiến trình ngầm không bao giờ tải lại."""
+        url = str(meta.get("src_url") or "").strip()
+        code = str(meta.get("code") or "").strip().upper()
+        if not (meta.get("auto_added") or url):
+            return False
+        cur = dict(self.settings.get("auto_policy") or DEFAULT_AUTO_POLICY)
+        changed = False
+        if url:
+            seen = list(cur.get("seen_urls") or [])
+            if url not in seen:
+                seen.append(url)
+                cur["seen_urls"] = seen[-600:]
+                changed = True
+        if code and len(code) >= 5:
+            dis = list(cur.get("dismissed_codes") or [])
+            if code not in dis:
+                dis.append(code)
+                cur["dismissed_codes"] = dis[-400:]
+                changed = True
+        if changed:
+            self.settings["auto_policy"] = cur
+        return changed
+
     def delete(self, doc_id: str) -> bool:
         with self.lock:
-            if doc_id not in self.library:
+            meta = self.library.pop(doc_id, None)
+            if meta is None:
                 return False
-            self.library.pop(doc_id)
             p = self.docs_dir / f"{_safe(doc_id)}.json"
             try:
                 p.unlink()
             except OSError:
                 pass
+            if self._remember_dismissed_policy(meta):
+                self._write_settings()
             self._write_library()
             self._queue_deleted(f"docs/{p.name}")
             return True
+
+    def batch_delete(self, doc_ids: list[str]) -> int:
+        """Xoá hàng loạt nhiều tài liệu chỉ trong 1 lần ghi ổ đĩa và 1 lần đồng bộ kho từ xa."""
+        if not doc_ids:
+            return 0
+        removed = 0
+        settings_dirty = False
+        with self.lock:
+            for doc_id in doc_ids[:500]:
+                meta = self.library.pop(doc_id, None)
+                if meta is None:
+                    continue
+                removed += 1
+                if self._remember_dismissed_policy(meta):
+                    settings_dirty = True
+                p = self.docs_dir / f"{_safe(doc_id)}.json"
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                self._queue_deleted(f"docs/{p.name}")
+            if removed:
+                if settings_dirty:
+                    self._write_settings()
+                self._write_library()
+        return removed
+
+    def batch_move(self, doc_ids: list[str], cat: str | None = None, series: str | None = None) -> int:
+        """Chuyển hàng loạt nhiều tài liệu sang một Kho thông minh (hoặc Bộ sách/Hồ sơ) cùng lúc."""
+        if not doc_ids:
+            return 0
+        valid_cats = {"party", "theory", "law", "defense", "study", "book", "article"}
+        now_ms = int(time.time() * 1000)
+        moved = 0
+        with self.lock:
+            for doc_id in doc_ids[:500]:
+                meta = self.library.get(doc_id)
+                if not meta:
+                    continue
+                if cat and cat in valid_cats:
+                    meta["cat"] = cat
+                    meta["cat_manual"] = True
+                    meta["dtype"] = catalog.detect_doc_type(
+                        str(meta.get("title") or ""), cat, str(meta.get("code") or ""), str(meta.get("ext") or ""), int(meta.get("chars") or 0)
+                    )
+                if series is not None:
+                    meta["series"] = series.strip()[:120]
+                    meta["series_manual"] = True
+                    if not meta["series"]:
+                        meta["vol"] = 0
+                meta["updated"] = now_ms
+                moved += 1
+            if moved:
+                self._write_library()
+                self._root.urgent = True
+        return moved
 
     # ------------------------------------------------------------------ sao lưu lên HF
     def _push(self) -> None:

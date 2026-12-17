@@ -462,6 +462,7 @@ class ProgressIn(BaseModel):
     vol: int | None = Field(default=None, ge=0, le=999)
     code: str | None = Field(default=None, max_length=40)
     sub: str | None = Field(default=None, max_length=180)
+    dtype: str | None = Field(default=None, max_length=80)
     bookmarks: list[dict] | None = None
     updated: int | None = None
 
@@ -483,6 +484,34 @@ async def library_delete(doc_id: str, actor: dict = Depends(require_auth)):
     if st is not None:
         st.delete(doc_id)
     return {"ok": True}
+
+
+class BatchDeleteIn(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+@app.post("/api/library/batch-delete")
+async def library_batch_delete(body: BatchDeleteIn, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"ok": True, "removed": len(body.ids)}
+    removed = await asyncio.to_thread(st.batch_delete, body.ids)
+    return {"ok": True, "removed": removed}
+
+
+class BatchMoveIn(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=500)
+    cat: str | None = Field(default=None, max_length=24)
+    series: str | None = Field(default=None, max_length=120)
+
+
+@app.post("/api/library/batch-move")
+async def library_batch_move(body: BatchMoveIn, actor: dict = Depends(require_auth)):
+    st = _store_for(actor)
+    if st is None:
+        return {"ok": True, "moved": len(body.ids)}
+    moved = await asyncio.to_thread(st.batch_move, body.ids, body.cat, body.series)
+    return {"ok": True, "moved": moved}
 
 
 class ImportIn(BaseModel):
@@ -617,8 +646,6 @@ def _sync_policies_blocking(max_override: int | None = None) -> dict:
                 continue
             meta = _new_meta(doc, "van-ban.web")
             issuer = cand.get("issuer") or "gov"
-            meta["cat"] = "law"
-            meta["cat_manual"] = True
             meta["auto_added"] = True
             meta["issuer"] = issuer
             meta["src_url"] = url
@@ -626,7 +653,6 @@ def _sync_policies_blocking(max_override: int | None = None) -> dict:
                 meta["code"] = code
             if cfg.get("auto_group_series", True):
                 meta["series"] = ISSUER_SERIES.get(issuer, "Văn bản pháp luật mới")
-                meta["series_manual"] = True
             date_part = f" ({cand['date']})" if cand.get("date") else ""
             code_part = f" · Số hiệu: {code}" if code else ""
             meta["sub"] = f"🆕 Tự động cập nhật{date_part} · {ISSUER_LABELS.get(issuer, 'Văn bản mới')}{code_part}"[:180]

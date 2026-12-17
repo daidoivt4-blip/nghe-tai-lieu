@@ -101,13 +101,19 @@
     <div id="lib-spotlight" class="spotlight-wrap" hidden></div>
     <div class="section-title">
       <div>
-        <h3>Kho sách & Văn bản khoa học</h3>
+        <h3>Hệ thống Kho thông minh</h3>
         <span id="lib-count" class="muted" style="font-size:13px"></span>
       </div>
-      <button class="org-btn" id="btn-organize" type="button" hidden title="Chuẩn hóa tên sách, gom Bộ sách, sửa bảng mã cũ và gộp bản trùng">
-        <svg><use href="#i-sparkle"/></svg> Chuẩn hóa kho
-      </button>
+      <div class="sec-acts">
+        <button class="org-btn ghost-org" id="btn-manage-docs" type="button" hidden title="Chọn nhiều tài liệu để xoá bớt hoặc chuyển kho cùng lúc">
+          <svg><use href="#i-trash"/></svg> <span>Chọn / Xoá</span>
+        </button>
+        <button class="org-btn" id="btn-organize" type="button" hidden title="Nhận diện loại tài liệu, phân về 7 Kho thông minh, sửa bảng mã cũ và gộp bản trùng">
+          <svg><use href="#i-sparkle"/></svg> <span>Phân kho</span>
+        </button>
+      </div>
     </div>
+    <div id="smart-khos" class="smart-khos" hidden></div>
     <div id="lib-shelves" class="shelves" hidden></div>
     <div id="lib-toolbar" class="lib-toolbar" hidden>
       <div class="search-box">
@@ -129,12 +135,20 @@
       </div>
     </div>
     <div id="lib-deep" class="deep-box" hidden></div>
+    <div id="select-helper" class="select-helper" hidden></div>
     <div id="doc-list" class="doc-list"></div>
     <div id="lib-empty" class="empty" hidden>
       <svg><use href="#i-headphones"/></svg>
       <p>Chưa có tài liệu nào.<br>Bấm <b>Chọn file</b> để thêm tài liệu đầu tiên.</p>
     </div>
   </main>
+  <div id="batch-bar" class="batch-bar" hidden>
+    <div class="batch-cnt" id="batch-cnt">Đã chọn 0 tài liệu</div>
+    <div class="batch-acts">
+      <button type="button" class="btn ghost" id="batch-move">📁 Chuyển kho</button>
+      <button type="button" class="btn danger-solid" id="batch-del"><svg><use href="#i-trash"/></svg> <span id="batch-del-lbl">Xoá</span></button>
+    </div>
+  </div>
   <div id="mini" class="mini" hidden>
     <img id="mini-cover" class="mini-cover" alt="">
     <div class="mini-info"><div id="mini-title" class="mini-title"></div><div id="mini-sub" class="mini-sub"></div></div>

@@ -298,48 +298,152 @@ def fold_vi(s: str) -> str:
 _DOC_CODE_RE = re.compile(
     r"\b(\d{1,4}(?:/\d{4})?[-/][A-ZĐ]{1,7}\d{0,2}(?:[-/][A-ZĐ0-9]{1,9})?)\b"
 )
+_PARTY_CODE_RE = re.compile(r"(?:[-/](?:TW|TƯ|BCSĐ|ĐU|ĐĐ)\b|[-/](?:NQ|CT|KL|QĐ|TB|KH|HD)[-/]TW\b)", re.I)
+_DEFENSE_CODE_RE = re.compile(r"(?:[-/](?:BQP|QUTW|BTTM|TCCT|BCA|QĐND)\b)", re.I)
+_PARTY_RE = re.compile(
+    r"(?:\b(?:văn kiện đại hội|điều lệ đảng)\b"
+    r"|\b(?:nghị quyết|chỉ thị|kết luận|quy định|quyết định|thông báo|kế hoạch|hướng dẫn)\b.{0,75}\b(?:trung ương|bộ chính trị|ban bí thư|ban chấp hành trung ương|đại hội đảng|của đảng)\b)",
+    re.I,
+)
+_PARTY_FOLD_RE = re.compile(
+    r"(?:\b(?:van kien dai hoi|dieu le dang)\b"
+    r"|\b(?:nghi quyet|chi thi|ket luan|quy dinh|quyet dinh|thong bao|ke hoach|huong dan)\b.{0,75}\b(?:trung uong|bo chinh tri|ban bi thu|ban chap hanh trung uong|dai hoi dang|cua dang)\b)",
+    re.I,
+)
+_DEFENSE_RE = re.compile(
+    r"\b(bộ quốc phòng|quân đội|quân sự|quốc phòng|quân ủy trung ương|sĩ quan|quân nhân|dân quân tự vệ|bộ đội biên phòng|cảnh sát biển|điều lệnh|hậu cần quân đội|vận tải quân sự|bộ công an|công an nhân dân)\b",
+    re.I,
+)
+_DEFENSE_FOLD_RE = re.compile(
+    r"\b(bo quoc phong|quan doi|quan su|quoc phong|quan uy trung uong|si quan|quan nhan|dan quan tu ve|bo doi bien phong|canh sat bien|dieu lenh|bo cong an|cong an nhan dan)\b",
+    re.I,
+)
 _LAW_RE = re.compile(
-    r"\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|nq[-/]|nđ[-/]|qđ[-/]|tt[-/]|ct[-/]|kl[-/])\b",
+    r"\b(nghị quyết|nghị định|luật|bộ luật|thông tư|quyết định|chỉ thị|kết luận|hiến pháp|pháp lệnh|quy chế|quy định|lệnh của chủ tịch nước|nq[-/]|nđ[-/]|qđ[-/]|tt[-/]|ct[-/]|kl[-/])\b",
     re.I,
 )
 _LAW_FOLD_RE = re.compile(
-    r"\b(nghi quyet|nghi dinh|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che)\b",
+    r"\b(nghi quyet|nghi dinh|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che|lenh cua chu tich nuoc)\b",
     re.I,
 )
 _STUDY_RE = re.compile(
-    r"\b(ôn thi|ôn tập|câu hỏi|bộ\s*\d+\s*câu|đề cương|bài giảng|giáo trình|bài tập|trắc nghiệm|tài liệu ôn|bồi dưỡng)\b",
+    r"\b(ôn thi|ôn tập|câu hỏi|bộ\s*\d+\s*câu|bài thi|nghị luận|đề cương|bài giảng|giáo trình|bài tập|trắc nghiệm|tài liệu ôn|bồi dưỡng|tóm tắt:)\b",
     re.I,
 )
 _STUDY_FOLD_RE = re.compile(
-    r"\b(on thi|on tap|cau hoi|bo\s*\d+\s*cau|de cuong|bai giang|giao trinh|bai tap|trac nghiem|tai lieu on|boi duong)\b",
+    r"\b(on thi|on tap|cau hoi|bo\s*\d+\s*cau|bai thi|nghi luan|de cuong|bai giang|giao trinh|bai tap|trac nghiem|tai lieu on|boi duong)\b",
     re.I,
 )
 _THEORY_RE = re.compile(
-    r"\b(hồ chí minh toàn tập|mác\s*[-–]\s*lênin|tư tưởng hồ chí minh|chủ nghĩa xã hội|cnxh|lý luận chính trị|xây dựng đảng|tổng bí thư|văn kiện đại hội|cương lĩnh)\b",
+    r"\b(hồ chí minh toàn tập|mác\s*[-–]\s*lênin|tư tưởng hồ chí minh|chủ nghĩa xã hội|cnxh|lý luận chính trị|xây dựng đảng|tổng bí thư|tbt\s+npt|cương lĩnh)\b",
     re.I,
 )
 _THEORY_FOLD_RE = re.compile(
-    r"\b(ho chi minh toan tap|mac\s*[-–]\s*lenin|tu tuong ho chi minh|chu nghia xa hoi|cnxh|ly luan chinh tri|xay dung dang|tong bi thu|van kien dai hoi)\b",
+    r"\b(ho chi minh toan tap|mac\s*[-–]\s*lenin|tu tuong ho chi minh|chu nghia xa hoi|cnxh|ly luan chinh tri|xay dung dang|tong bi thu|tbt\s+npt)\b",
     re.I,
 )
-_BOOK_RE = re.compile(r"\b(sách|tiểu thuyết|truyện|hồi ký|tuyển tập|toàn tập|chuyên khảo|tập\s+\d)\b", re.I)
+_BOOK_RE = re.compile(r"\b(sách|tiểu thuyết|truyện|hồi ký|tuyển tập|toàn tập|chuyên khảo|cẩm nang|tập\s+\d)\b", re.I)
 
 
-def auto_category(title: str, ext: str = "", chars: int = 0, sample_text: str = "") -> str:
+def auto_category(title: str, ext: str = "", chars: int = 0, sample_text: str = "", code: str = "", issuer: str = "") -> str:
     t = (title or "").strip()
     ft = fold_vi(t)
     fs = fold_vi(sample_text[:2500]) if sample_text else ""
-    # Ưu tiên Ôn thi / Đề cương trước (ví dụ "Ôn thi Cao cấp Lý luận chính trị" thuộc kệ Ôn thi)
+    c_up = (code or "").upper()
+    # 1) Ưu tiên Kho Học tập · Ôn thi & Đề cương trước (ví dụ "Ôn thi Cao cấp Lý luận chính trị")
     if _STUDY_RE.search(t) or _STUDY_FOLD_RE.search(ft):
         return "study"
-    if _LAW_RE.search(t) or _LAW_FOLD_RE.search(ft):
-        return "law"
-    if _THEORY_RE.search(t) or _THEORY_FOLD_RE.search(ft) or "ho chi minh toan tap" in fs:
+    # 2) Bộ Hồ Chí Minh Toàn tập -> Kho Lý luận · Kinh điển
+    if "ho chi minh toan tap" in ft or "ho chi minh toan tap" in fs[:1600]:
         return "theory"
+    # 3) Kho Quân sự · Quốc phòng – An ninh (Thông tư BQP, Quân ủy TW, chế độ Quân đội, Công an...)
+    if _DEFENSE_CODE_RE.search(c_up) or _DEFENSE_CODE_RE.search(t.upper()) or _DEFENSE_RE.search(t) or _DEFENSE_FOLD_RE.search(ft):
+        return "defense"
+    # 4) Kho Văn kiện · Nghị quyết Đảng (Nghị quyết TW, Bộ Chính trị, Ban Bí thư, Chỉ thị/Kết luận/Quy định TW)
+    if (
+        issuer == "party"
+        or _PARTY_CODE_RE.search(c_up)
+        or _PARTY_CODE_RE.search(t.upper())
+        or _PARTY_RE.search(t)
+        or _PARTY_FOLD_RE.search(ft)
+    ):
+        return "party"
+    # 5) Kho Luật · Chính sách Nhà nước (Luật Quốc hội, Nghị định Chính phủ, Quyết định Thủ tướng, Thông tư...)
+    if issuer in ("na", "gov") or _LAW_RE.search(t) or _LAW_FOLD_RE.search(ft) or bool(c_up and ("/QH" in c_up or "/NĐ-" in c_up or "/ND-" in c_up or "/TT-" in c_up or "/QĐ-" in c_up)):
+        return "law"
+    # 6) Kho Lý luận · Kinh điển (tác phẩm lý luận CNXH, Mác-Lênin, Tư tưởng HCM, Tổng Bí thư...)
+    if _THEORY_RE.search(t) or _THEORY_FOLD_RE.search(ft):
+        return "theory"
+    # 7) Kho Sách · Chuyên khảo hoặc Kho Bài viết · Tin tức
     e = (ext or "").lower().lstrip(".")
-    if e in ("epub", "fb2") or chars >= 100_000 or _BOOK_RE.search(t) or re.search(r"\btap\s+\d{1,2}\b", ft):
+    if e in ("epub", "fb2") or chars >= 95_000 or _BOOK_RE.search(t) or re.search(r"\btap\s+\d{1,2}\b", ft):
         return "book"
     return "article"
+
+
+def detect_doc_type(title: str, cat: str, code: str = "", ext: str = "", chars: int = 0) -> str:
+    """Nhận diện nhãn loại hình tài liệu cụ thể (hiển thị trên thẻ sách & bìa sách)."""
+    ft = fold_vi(title)
+    c = (code or "").upper()
+    if "ho chi minh toan tap" in ft:
+        return "Bộ sách kinh điển"
+    if cat == "party":
+        if "nghi quyet" in ft or "-NQ/" in c:
+            return "Nghị quyết Trung ương"
+        if "chi thi" in ft or "-CT/" in c:
+            return "Chỉ thị Trung ương"
+        if "ket luan" in ft or "-KL/" in c:
+            return "Kết luận Bộ Chính trị"
+        if "quy dinh" in ft or "-QĐ/" in c or "-QD/" in c:
+            return "Quy định Trung ương"
+        if "thong bao" in ft or "-TB/" in c:
+            return "Thông báo Trung ương"
+        if "van kien" in ft:
+            return "Văn kiện Đại hội"
+        return "Văn kiện của Đảng"
+    if cat == "defense":
+        if "thong tu" in ft or "/TT-BQP" in c:
+            return "Thông tư Quốc phòng"
+        if "nghi dinh" in ft or "/NĐ-CP" in c:
+            return "Nghị định Quốc phòng"
+        if "luat" in ft or "/QH" in c:
+            return "Luật Quốc phòng · An ninh"
+        return "Quân sự · Quốc phòng"
+    if cat == "law":
+        if "hien phap" in ft:
+            return "Hiến pháp"
+        if "bo luat" in ft:
+            return "Bộ luật"
+        if "lenh cua chu tich nuoc" in ft:
+            return "Lệnh Chủ tịch nước"
+        if "luat" in ft or "/QH" in c:
+            return "Luật Quốc hội"
+        if "nghi dinh" in ft or "/NĐ-CP" in c or "/ND-CP" in c:
+            return "Nghị định Chính phủ"
+        if "thong tu" in ft or "/TT-" in c:
+            return "Thông tư Bộ ngành"
+        if "quyet dinh" in ft or "/QĐ-" in c or "/QD-" in c:
+            return "Quyết định Thủ tướng" if "TTg" in (code or "") else "Quyết định"
+        if "nghi quyet" in ft or "/NQ-" in c:
+            return "Nghị quyết Quốc hội · CP"
+        return "Văn bản pháp luật"
+    if cat == "study":
+        if "cao cap ly luan" in ft:
+            return "Đề cương Cao cấp LLCT"
+        if "giao trinh" in ft or "bai giang" in ft:
+            return "Giáo trình · Bài giảng"
+        if "tom tat" in ft:
+            return "Bản tóm tắt AI"
+        return "Đề cương · Ôn tập"
+    if cat == "theory":
+        return "Chuyên khảo Lý luận"
+    if cat == "book":
+        return "Sách điện tử" if ext in ("epub", "fb2") else "Sách · Chuyên khảo"
+    if ext in ("jpg", "jpeg", "png", "webp"):
+        return "Bản chụp tài liệu"
+    if ext == "web":
+        return "Bài báo · Thời sự"
+    return "Bài viết · Tài liệu"
 
 
 def _extract_doc_code(title: str, head_text: str = "") -> str:
@@ -357,23 +461,8 @@ def _extract_doc_code(title: str, head_text: str = "") -> str:
     return ""
 
 
-def _law_kind_subtitle(title: str, code: str) -> str:
-    ft = fold_vi(title)
-    kind = "Văn bản pháp quy"
-    if "nghi quyet" in ft or "-NQ/" in code:
-        kind = "Nghị quyết Trung ương / Bộ Chính trị" if "/TW" in code else "Nghị quyết"
-    elif "chi thi" in ft or "-CT/" in code:
-        kind = "Chỉ thị Trung ương / Bộ Chính trị" if "/TW" in code else "Chỉ thị"
-    elif "ket luan" in ft or "-KL/" in code:
-        kind = "Kết luận Trung ương"
-    elif "luat" in ft or "/QH" in code:
-        kind = "Luật Quốc hội"
-    elif "nghi dinh" in ft or "/NĐ-CP" in code or "/ND-CP" in code:
-        kind = "Nghị định Chính phủ"
-    elif "thong tu" in ft or "/TT-" in code:
-        kind = "Thông tư"
-    elif "quyet dinh" in ft or "/QĐ-" in code:
-        kind = "Quyết định"
+def _law_kind_subtitle(title: str, code: str, cat: str = "law") -> str:
+    kind = detect_doc_type(title, cat, code)
     return f"Số hiệu: {code} · {kind}" if code else kind
 
 
@@ -431,6 +520,7 @@ def catalog_document(meta: dict, content: dict | None = None, auto_retitle: bool
             out["vol"] = vol
         if not out.get("cat_manual"):
             out["cat"] = "theory"
+        out["dtype"] = "Bộ sách kinh điển"
         out["sub"] = (f"Giai đoạn {period} · " if period else "") + "NXB Chính trị quốc gia Sự thật"
         if auto_retitle and (not _has_vietnamese_diacritics(title) or re.fullmatch(r"tap\s*\d+", ft) or "taptap" in ft):
             if vol:
@@ -447,20 +537,49 @@ def catalog_document(meta: dict, content: dict | None = None, auto_retitle: bool
             out["series"] = base_series
             out["vol"] = int(m_ser.group(2))
 
-    # 3) Phân loại học thuật & rút trích số hiệu văn bản Đảng / Pháp luật
+    # 3) Phân loại Kho thông minh & rút trích số hiệu văn bản Đảng / Quân sự / Pháp luật
     chars = int(out.get("chars") or 0)
-    if not out.get("cat_manual"):
+    issuer = str(out.get("issuer") or "")
+    code_probe = _extract_doc_code(title, head_text)
+    if not out.get("cat_manual") or out.get("auto_added"):
         prev_cat = out.get("cat") or ""
-        auto_cat = auto_category(title, out.get("ext", ""), chars, head_text)
-        if not prev_cat or prev_cat in ("book", "article") or auto_cat in ("law", "study", "theory"):
+        auto_cat = auto_category(title, out.get("ext", ""), chars, head_text, code=code_probe, issuer=issuer)
+        if out.get("auto_added") or not prev_cat or prev_cat in ("book", "article", "law") or auto_cat in ("party", "defense", "law", "study", "theory"):
             out["cat"] = auto_cat
 
     cat = out.get("cat") or "article"
-    code = _extract_doc_code(title, head_text if cat == "law" else "")
+    code = code_probe if cat in ("party", "defense", "law") else _extract_doc_code(title, "")
     if code:
         out["code"] = code
-    elif cat != "law":
+    elif cat not in ("party", "defense", "law"):
         out.pop("code", None)
+
+    out["dtype"] = detect_doc_type(out.get("title", title), cat, code, str(out.get("ext") or ""), chars)
+
+    # Tự động điều chỉnh Hồ sơ (series) cho văn bản tự động cập nhật theo đúng Kho thông minh mới
+    if out.get("auto_added"):
+        cur_ser = str(out.get("series") or "")
+        auto_series_names = {
+            "", "Văn bản mới của Đảng", "Luật & Nghị quyết Quốc hội mới",
+            "Nghị định & Chính sách Chính phủ mới", "Văn bản Quốc phòng · Quân đội mới",
+        }
+        if cur_ser in auto_series_names:
+            if cat == "defense":
+                out["series"] = "Văn bản Quốc phòng · Quân đội mới"
+            elif cat == "party":
+                out["series"] = "Văn bản mới của Đảng"
+            elif issuer == "na":
+                out["series"] = "Luật & Nghị quyết Quốc hội mới"
+            elif cat == "law":
+                out["series"] = "Nghị định & Chính sách Chính phủ mới"
+
+    # Làm đẹp tên sách IN HOA viết tắt kiểu "CNXH VÀ CON ĐƯỜNG ĐI LÊN CNXH CỦA TBT NPT"
+    if auto_retitle and title.isupper() and len(title) >= 14:
+        pretty_caps = re.sub(r"\bCỦA\s+TBT\s+NPT\b", "— Tổng Bí thư Nguyễn Phú Trọng", title)
+        pretty_caps = _smart_sentence_case(pretty_caps)
+        out["title"] = pretty_caps[:180]
+        title = out["title"]
+        ft = fold_vi(title)
 
     # 4) Khôi phục tiêu đề tiếng Việt có dấu cho file đặt tên không dấu (ví dụ "Bo 12 Cau On Thi Quan Ly Kinh Te-v2")
     if auto_retitle and not _has_vietnamese_diacritics(title) and len(title) >= 8 and head_lines:
@@ -484,14 +603,14 @@ def catalog_document(meta: dict, content: dict | None = None, auto_retitle: bool
                 out["title"] = pretty[:180]
 
     # 5) Tạo phụ đề biên mục khoa học (sub)
-    if not out.get("sub"):
-        if cat == "law":
-            out["sub"] = _law_kind_subtitle(out.get("title", title), code)
+    if not out.get("sub") or (cat in ("party", "defense", "law") and not out.get("auto_added") and "Số hiệu:" in str(out.get("sub") or "")):
+        if cat in ("party", "defense", "law"):
+            out["sub"] = _law_kind_subtitle(out.get("title", title), code, cat)
         elif cat == "study":
             subj = next((ln for ln in head_lines[:4] if _has_vietnamese_diacritics(ln) and len(ln) <= 95), "")
             out["sub"] = _smart_sentence_case(subj) if subj and subj.isupper() else (subj or "Tài liệu học tập & ôn thi")
         elif cat == "theory":
-            out["sub"] = "Tài liệu Lý luận chính trị & Tư tưởng"
+            out["sub"] = "Tác phẩm Lý luận chính trị & Tư tưởng"
         else:
             ch_cnt = len((content or {}).get("chapters") or [])
             if ch_cnt >= 2:
@@ -530,6 +649,10 @@ def _smart_sentence_case(s: str) -> str:
             cap_next = False
     res = "".join(out)
     # Viết hoa một số danh từ riêng thông dụng
-    for proper in ("Việt Nam", "Hồ Chí Minh", "Đảng", "Nhà nước", "Chính phủ", "Quốc hội", "Cao cấp Lý luận Chính trị", "Quản lý kinh tế"):
+    for proper in (
+        "Việt Nam", "Hồ Chí Minh", "Nguyễn Phú Trọng", "Tổng Bí thư", "Bộ Chính trị", "Ban Bí thư",
+        "Trung ương", "Đảng", "Nhà nước", "Chính phủ", "Quốc hội", "Quân đội",
+        "Cao cấp Lý luận Chính trị", "Quản lý kinh tế",
+    ):
         res = re.sub(re.escape(proper), proper, res, flags=re.I)
     return res

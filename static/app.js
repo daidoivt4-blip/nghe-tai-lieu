@@ -62,23 +62,72 @@ function highlightMatch(text, q) {
 const VI_COLLATOR = new Intl.Collator('vi', { numeric: true, sensitivity: 'base' });
 
 const CATS = {
-  theory:  { label: 'Tủ Lý luận · Tư tưởng', short: 'Lý luận · Tư tưởng', icon: '🏛️', order: 1 },
-  law:     { label: 'Tủ Nghị quyết · Pháp luật', short: 'Nghị quyết · Luật', icon: '⚖️', order: 2 },
-  study:   { label: 'Tủ Học tập · Ôn thi', short: 'Học tập · Ôn thi', icon: '🎓', order: 3 },
-  book:    { label: 'Tủ Sách · Chuyên khảo', short: 'Sách · Chuyên khảo', icon: '📚', order: 4 },
-  article: { label: 'Tủ Bài viết · Phân tích', short: 'Bài viết', icon: '📄', order: 5 },
+  party:   { label: 'Kho Văn kiện · Nghị quyết Đảng', short: 'Văn kiện Đảng', icon: '🚩', order: 1 },
+  theory:  { label: 'Kho Lý luận · Kinh điển', short: 'Lý luận · Kinh điển', icon: '🏛️', order: 2 },
+  law:     { label: 'Kho Luật · Chính sách Nhà nước', short: 'Luật · Chính sách', icon: '⚖️', order: 3 },
+  defense: { label: 'Kho Quân sự · Quốc phòng', short: 'Quân sự · Quốc phòng', icon: '🛡️', order: 4 },
+  study:   { label: 'Kho Học tập · Ôn thi', short: 'Học tập · Ôn thi', icon: '🎓', order: 5 },
+  book:    { label: 'Kho Sách · Chuyên khảo', short: 'Sách · Chuyên khảo', icon: '📚', order: 6 },
+  article: { label: 'Kho Bài viết · Tin tức', short: 'Bài viết · Tin tức', icon: '📄', order: 7 },
 };
 function guessCat(d) {
-  if (d && d.cat && CATS[d.cat]) return d.cat;
   const t = String(d?.title || '');
+  const code = String(d?.code || '').toUpperCase();
   const ft = foldVi(t + ' ' + (d?.series || ''));
   const e = String(d?.ext || '').toLowerCase();
-  if (/\b(on thi|on tap|cau hoi|bo \d+ cau|de cuong|bai giang|giao trinh|trac nghiem|boi duong)\b/i.test(ft)) return 'study';
-  if (/\b(nghi quyet|nghi dinh|luat|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che|quy dinh)\b/i.test(ft)
+  if (d && d.cat && CATS[d.cat]) {
+    // Tự nâng cấp các tài liệu cũ ở tủ 'law' sang 'party' hoặc 'defense' nếu chưa được người dùng gán tay
+    if (d.cat === 'law' && (!d.cat_manual || d.auto_added)) {
+      if (/[-/](BQP|QUTW|BTTM|TCCT|BCA|QDND)\b/i.test(code + ' ' + t)
+          || /\b(bo quoc phong|quan doi|quan su|quoc phong|quan uy trung uong|si quan|quan nhan|bo cong an|cong an nhan dan)\b/i.test(ft)) {
+        return 'defense';
+      }
+      if (d.issuer === 'party' || /[-/](TW|TU|BCSD)\b/i.test(code + ' ' + t)
+          || /\b(nghi quyet|chi thi|ket luan|quy dinh|quyet dinh|thong bao).{0,65}\b(trung uong|bo chinh tri|ban bi thu|cua dang)\b/i.test(ft)) {
+        return 'party';
+      }
+    }
+    return d.cat;
+  }
+  if (/\b(on thi|on tap|cau hoi|bo \d+ cau|bai thi|nghi luan|de cuong|bai giang|giao trinh|trac nghiem|boi duong)\b/i.test(ft)) return 'study';
+  if (ft.includes('ho chi minh toan tap')) return 'theory';
+  if (/[-/](BQP|QUTW|BTTM|TCCT|BCA|QDND)\b/i.test(code + ' ' + t)
+      || /\b(bo quoc phong|quan doi|quan su|quoc phong|quan uy trung uong|si quan|quan nhan|dan quan tu ve|dieu lenh|bo cong an|cong an nhan dan)\b/i.test(ft)) return 'defense';
+  if (d?.issuer === 'party' || /[-/](TW|TU|BCSD)\b/i.test(code + ' ' + t)
+      || /\b(van kien dai hoi|dieu le dang)\b/i.test(ft)
+      || /\b(nghi quyet|chi thi|ket luan|quy dinh|quyet dinh|thong bao).{0,65}\b(trung uong|bo chinh tri|ban bi thu|cua dang)\b/i.test(ft)) return 'party';
+  if (/\b(nghi quyet|nghi dinh|luat|bo luat|thong tu|quyet dinh|chi thi|ket luan|hien phap|phap lenh|quy che|quy dinh|lenh cua chu tich nuoc)\b/i.test(ft)
       || /\b(nq|nd|qd|tt|ct|kl)[-/]/i.test(t)) return 'law';
-  if (/\b(ho chi minh toan tap|mac\s*-\s*lenin|tu tuong ho chi minh|chu nghia xa hoi|cnxh|ly luan chinh tri|xay dung dang|tong bi thu|van kien dai hoi)\b/i.test(ft)) return 'theory';
-  if (['epub', 'fb2'].includes(e) || (d?.chars || 0) >= 100000 || /\b(sach|tieu thuyet|truyen|hoi ky|tuyen tap|toan tap|chuyen khao|tap \d{1,2})\b/i.test(ft)) return 'book';
+  if (/\b(mac\s*-\s*lenin|tu tuong ho chi minh|chu nghia xa hoi|cnxh|ly luan chinh tri|xay dung dang|tong bi thu)\b/i.test(ft)) return 'theory';
+  if (['epub', 'fb2'].includes(e) || (d?.chars || 0) >= 95000 || /\b(sach|tieu thuyet|truyen|hoi ky|tuyen tap|toan tap|chuyen khao|cam nang|tap \d{1,2})\b/i.test(ft)) return 'book';
   return 'article';
+}
+function guessDocType(d) {
+  if (d?.dtype) return d.dtype;
+  const cat = guessCat(d);
+  const ft = foldVi(d?.title || '');
+  const c = String(d?.code || '').toUpperCase();
+  if (ft.includes('ho chi minh toan tap')) return 'Bộ sách kinh điển';
+  if (cat === 'party') {
+    if (ft.includes('nghi quyet') || c.includes('-NQ/')) return 'Nghị quyết Trung ương';
+    if (ft.includes('chi thi') || c.includes('-CT/')) return 'Chỉ thị Trung ương';
+    if (ft.includes('ket luan') || c.includes('-KL/')) return 'Kết luận Bộ Chính trị';
+    if (ft.includes('quy dinh') || c.includes('-QĐ/') || c.includes('-QD/')) return 'Quy định Trung ương';
+    if (ft.includes('thong bao') || c.includes('-TB/')) return 'Thông báo Trung ương';
+    return 'Văn kiện của Đảng';
+  }
+  if (cat === 'defense') return (ft.includes('thong tu') || c.includes('/TT-BQP')) ? 'Thông tư Quốc phòng' : 'Quân sự · Quốc phòng';
+  if (cat === 'law') {
+    if (ft.includes('luat') || c.includes('/QH')) return 'Luật Quốc hội';
+    if (ft.includes('nghi dinh') || c.includes('/NĐ-CP') || c.includes('/ND-CP')) return 'Nghị định Chính phủ';
+    if (ft.includes('thong tu') || c.includes('/TT-')) return 'Thông tư Bộ ngành';
+    if (ft.includes('quyet dinh') || c.includes('/QĐ-')) return 'Quyết định';
+    return 'Văn bản pháp luật';
+  }
+  if (cat === 'study') return ft.includes('cao cap ly luan') ? 'Đề cương Cao cấp LLCT' : 'Đề cương · Ôn tập';
+  if (cat === 'theory') return 'Chuyên khảo Lý luận';
+  if (cat === 'book') return 'Sách · Chuyên khảo';
+  return 'Bài viết · Tài liệu';
 }
 function inferSeries(d) {
   if (d?.series) return { series: d.series, vol: +d.vol || 0 };
@@ -270,16 +319,22 @@ const Cover = {
     const g = cv.getContext('2d');
     const h = this.hash(meta.title || meta.id);
 
-    // Bảng màu chuyên ngành học thuật & pháp quy
-    let c0, c1, accent = '#fcd34d', headTag = (meta.ext || 'VĂN BẢN').toUpperCase().slice(0, 8);
-    if (cat === 'theory') {
-      c0 = '#991b1b'; c1 = '#450a0a'; accent = '#fbbf24';
-      headTag = series ? 'BỘ SÁCH KINH ĐIỂN' : 'LÝ LUẬN · TƯ TƯỞNG';
+    // Bảng màu chuyên ngành cho 7 Kho thông minh
+    let c0, c1, accent = '#fcd34d', headTag = (meta.dtype || meta.ext || 'VĂN BẢN').toUpperCase().slice(0, 20);
+    if (cat === 'party') {
+      c0 = '#b91c1c'; c1 = '#5f0909'; accent = '#fde047';
+      headTag = meta.code || 'VĂN KIỆN CỦA ĐẢNG';
+    } else if (cat === 'theory') {
+      c0 = '#7f1d1d'; c1 = '#3b0712'; accent = '#fbbf24';
+      headTag = series ? 'BỘ SÁCH KINH ĐIỂN' : 'LÝ LUẬN · KINH ĐIỂN';
+    } else if (cat === 'defense') {
+      c0 = '#166534'; c1 = '#052e16'; accent = '#fde047';
+      headTag = meta.code || 'QUÂN SỰ · QUỐC PHÒNG';
     } else if (cat === 'law') {
       c0 = '#1e3a8a'; c1 = '#0f172a'; accent = '#fcd34d';
-      headTag = meta.code || 'VĂN BẢN PHÁP QUY';
+      headTag = meta.code || 'LUẬT · CHÍNH SÁCH';
     } else if (cat === 'study') {
-      c0 = '#065f46'; c1 = '#022c22'; accent = '#6ee7b7';
+      c0 = '#0f766e'; c1 = '#042f2e'; accent = '#6ee7b7';
       headTag = 'HỌC TẬP · ÔN THI';
     } else if (cat === 'book') {
       const h1 = (h % 260) + 15;
@@ -479,7 +534,7 @@ $('#btn-space-reg').onclick = () => ToolShare.openAccountSheet('reg');
 const SERVER_FIELDS = [
   'id', 'title', 'ext', 'added', 'chars', 'segCount', 'pos', 'finished',
   'updated', 'opened', 'cat', 'cat_manual', 'fav', 'bookmarks',
-  'series', 'series_manual', 'vol', 'code', 'sub', 'cver',
+  'series', 'series_manual', 'vol', 'code', 'sub', 'dtype', 'cver',
   'auto_added', 'issuer', 'src_url',
 ];
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => k in o).map((k) => [k, o[k]]));
@@ -533,7 +588,7 @@ const Sync = {
     if (API.role === 'guest') return;
     this.pending.set(
       meta.id,
-      pick(meta, ['pos', 'finished', 'opened', 'title', 'cat', 'cat_manual', 'fav', 'series', 'series_manual', 'vol', 'code', 'sub', 'bookmarks', 'updated'])
+      pick(meta, ['pos', 'finished', 'opened', 'title', 'cat', 'cat_manual', 'fav', 'series', 'series_manual', 'vol', 'code', 'sub', 'dtype', 'bookmarks', 'updated'])
     );
     clearTimeout(this.timer);
     if (now) this.flush(true); else this.timer = setTimeout(() => this.flush(), 4000);
@@ -550,10 +605,13 @@ const Sync = {
   },
 };
 
-/* ============================================================= LIBRARY (KHO SÁCH KHOA HỌC) */
+/* ============================================================= LIBRARY (7 KHO THÔNG MINH & QUẢN LÝ XOÁ HÀNG LOẠT) */
 const Library = {
   query: '',
   openSeries: new Set(),
+  selectMode: false,
+  selected: new Set(),
+  lastShownDocs: [],
   async show() {
     show('library');
     if (location.hash) history.replaceState(null, '', location.pathname);
@@ -563,6 +621,35 @@ const Library = {
     await this.render();
     if (await Sync.pull()) { await this.render(); Stats.renderBanner(); }
   },
+  toggleSelectMode(force) {
+    this.selectMode = force !== undefined ? !!force : !this.selectMode;
+    if (!this.selectMode) this.selected.clear();
+    this.updateBatchBar();
+    this.render();
+  },
+  toggleSelectId(id) {
+    if (!id) return;
+    if (this.selected.has(id)) this.selected.delete(id); else this.selected.add(id);
+    this.updateBatchBar();
+    this.render();
+  },
+  updateBatchBar() {
+    const bar = $('#batch-bar'), mBtn = $('#btn-manage-docs');
+    const n = this.selected.size;
+    if (mBtn) {
+      mBtn.classList.toggle('active', this.selectMode);
+      const sp = mBtn.querySelector('span');
+      if (sp) sp.textContent = this.selectMode ? 'Xong ✕' : 'Chọn / Xoá';
+    }
+    if (!bar) return;
+    const showBar = this.selectMode && n > 0;
+    bar.hidden = !showBar;
+    $('#view-library').classList.toggle('has-batch', showBar);
+    if (showBar) {
+      $('#batch-cnt').textContent = `Đã chọn ${n} tài liệu`;
+      $('#batch-del-lbl').textContent = `Xoá (${n})`;
+    }
+  },
   matchShelf(d, shelf, seriesCounts = null) {
     if (shelf === 'all') return true;
     if (shelf === 'auto') return !!d.auto_added;
@@ -571,6 +658,7 @@ const Library = {
       return !!(s && (!seriesCounts || (seriesCounts.get(s) || 0) >= 2 || d.series_manual));
     }
     if (shelf === 'reading') return !d.finished && (d.pos || 0) > 0;
+    if (shelf === 'done') return !!d.finished;
     if (shelf === 'fav') return !!d.fav;
     if (shelf === 'dl') return !!(d.dl && d.dl.done > 0);
     return guessCat(d) === shelf;
@@ -578,7 +666,7 @@ const Library = {
   matchQuery(d, fq) {
     if (!fq) return true;
     const { series, vol } = inferSeries(d);
-    const hay = foldVi(`${d.title || ''} ${d.sub || ''} ${series} ${d.code || ''} ${vol ? 'tap ' + vol : ''}`);
+    const hay = foldVi(`${d.title || ''} ${d.sub || ''} ${d.dtype || ''} ${series} ${d.code || ''} ${vol ? 'tap ' + vol : ''}`);
     return hay.includes(fq);
   },
   sortDocs(arr, sortBy, curShelf, fq) {
@@ -635,9 +723,12 @@ const Library = {
     const status = d.finished ? 'Đã hoàn thành' : pct > 0 ? `Đã nghe ${pct}%` : 'Chưa nghe';
     const playing = Reader.meta?.id === d.id;
     const cat = CATS[guessCat(d)] || CATS.article;
+    const dtype = guessDocType(d);
     const bmCnt = Array.isArray(d.bookmarks) ? d.bookmarks.length : 0;
     const { series, vol } = inferSeries(d);
-    return `<div class="doc-card ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
+    const isSel = this.selectMode && this.selected.has(d.id);
+    return `<div class="doc-card ${playing ? 'now' : ''} ${isSel ? 'is-sel' : ''}" data-id="${esc(d.id)}">
+      ${this.selectMode ? `<span class="sel-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
       <img class="doc-cover" alt="" src="${Cover.get(d)}">
       <div class="doc-info">
         <div class="doc-title">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
@@ -647,6 +738,7 @@ const Library = {
           ${d.auto_added ? '<span class="badge auto-new">🆕 Tự động cập nhật</span>' : ''}
           ${d.fav ? '<span class="badge fav">⭐ Trọng tâm</span>' : ''}
           ${d.code ? `<span class="badge code">${esc(d.code)}</span>` : ''}
+          ${dtype ? `<span class="badge dtype">${esc(dtype)}</span>` : ''}
           ${vol > 0 ? `<span class="badge vol">Tập ${vol}</span>` : ''}
           ${series && !vol ? `<span class="badge vol">📦 ${esc(series.slice(0, 28))}</span>` : ''}
           <span class="badge">${cat.icon} ${esc(cat.short)}</span>
@@ -655,7 +747,7 @@ const Library = {
         <div class="doc-dl" data-dl="${esc(d.id)}">${Offline.label(d)}</div>
         <div class="doc-bar"><i style="width:${d.finished ? 100 : pct}%"></i></div>
       </div>
-      <button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn tài liệu"><svg><use href="#i-more"/></svg></button>
+      ${this.selectMode ? '' : `<button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn tài liệu"><svg><use href="#i-more"/></svg></button>`}
     </div>`;
   },
   seriesBoxHTML(seriesName, vols, fq) {
@@ -683,6 +775,7 @@ const Library = {
     const nums = sorted.map((x) => inferSeries(x).vol).filter((n) => n > 0);
     const unit = hasVolNums ? 'tập' : 'văn bản';
     const rangeTxt = nums.length >= 2 ? `Tập ${Math.min(...nums)} → Tập ${Math.max(...nums)}` : `${sorted.length} ${unit}`;
+    const allInSeriesSel = this.selectMode && sorted.every((v) => this.selected.has(v.id));
 
     return `<div class="series-box ${isOpen ? 'open' : ''}" data-series-box="${esc(seriesName)}">
       <div class="series-head" data-series-tog="${esc(seriesName)}">
@@ -696,7 +789,9 @@ const Library = {
           <div class="doc-bar"><i style="width:${totalPct}%"></i></div>
         </div>
         <div class="series-acts">
-          <button type="button" class="series-play" data-series-play="${esc(activeVol.id)}">▶ ${activeNum ? `Tập ${activeNum}` : 'Nghe'}</button>
+          ${this.selectMode
+            ? `<button type="button" class="series-play" data-series-sel="${esc(seriesName)}">${allInSeriesSel ? '✓ Bỏ chọn bộ' : `☑️ Chọn cả (${sorted.length})`}</button>`
+            : `<button type="button" class="series-play" data-series-play="${esc(activeVol.id)}">▶ ${activeNum ? `Tập ${activeNum}` : 'Nghe'}</button>`}
           <button type="button" class="series-tog" data-series-tog="${esc(seriesName)}">${isOpen ? '▴ Thu gọn' : `▾ Mở ${sorted.length} ${unit}`}</button>
         </div>
       </div>
@@ -705,15 +800,17 @@ const Library = {
         const pct = v.segCount ? Math.round((v.pos || 0) / Math.max(1, v.segCount - 1) * 100) : 0;
         const st = v.finished ? '✔ Đã xong' : pct > 0 ? `Đang nghe ${pct}%` : 'Chưa nghe';
         const now = Reader.meta?.id === v.id;
+        const vSel = this.selectMode && this.selected.has(v.id);
         const pill = vn > 0 ? `Tập ${String(vn).padStart(2, '0')}` : (v.code || (v.auto_added ? '🆕 Mới' : `#${idx + 1}`));
-        return `<div class="vol-row ${now ? 'now' : ''}" data-id="${esc(v.id)}">
+        return `<div class="vol-row ${now ? 'now' : ''} ${vSel ? 'is-sel' : ''}" data-id="${esc(v.id)}">
+          ${this.selectMode ? `<span class="sel-chk ${vSel ? 'on' : ''}">${vSel ? '✓' : ''}</span>` : ''}
           <span class="vol-num">${esc(pill)}</span>
           <div class="vol-body">
             <div class="vol-title">${fq ? highlightMatch(v.title, this.query) : esc(v.title)}</div>
             <div class="vol-sub">${v.sub ? esc(v.sub) + ' · ' : ''}~${fmtDur((v.chars || 0) / CHARS_PER_SEC)} · ${st}</div>
             ${pct > 0 || v.finished ? `<div class="doc-bar" style="margin-top:5px"><i style="width:${v.finished ? 100 : pct}%"></i></div>` : ''}
           </div>
-          <button class="icon-btn doc-more" data-doc-menu="${esc(v.id)}" aria-label="Tuỳ chọn tập"><svg><use href="#i-more"/></svg></button>
+          ${this.selectMode ? '' : `<button class="icon-btn doc-more" data-doc-menu="${esc(v.id)}" aria-label="Tuỳ chọn tập"><svg><use href="#i-more"/></svg></button>`}
         </div>`;
       }).join('')}</div>` : ''}
     </div>`;
@@ -763,10 +860,12 @@ const Library = {
     return `<div class="doc-grid">${docs.map((d) => {
       const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
       const playing = Reader.meta?.id === d.id;
-      return `<div class="grid-card ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
+      const isSel = this.selectMode && this.selected.has(d.id);
+      return `<div class="grid-card ${playing ? 'now' : ''} ${isSel ? 'is-sel' : ''}" data-id="${esc(d.id)}">
         <div class="grid-cover-wrap">
+          ${this.selectMode ? `<span class="sel-chk grid-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
           <img alt="" src="${Cover.get(d)}">
-          <button type="button" class="grid-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>
+          ${this.selectMode ? '' : `<button type="button" class="grid-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>`}
         </div>
         <div class="grid-title">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
         <div class="grid-meta">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)}${pct > 0 && !d.finished ? ` · ${pct}%` : (d.finished ? ' · ✔ Xong' : '')}</div>
@@ -778,29 +877,74 @@ const Library = {
     return `<div class="cat-table">${docs.map((d) => {
       const pct = d.segCount ? Math.round((d.pos || 0) / Math.max(1, d.segCount - 1) * 100) : 0;
       const playing = Reader.meta?.id === d.id;
+      const isSel = this.selectMode && this.selected.has(d.id);
       const cat = CATS[guessCat(d)] || CATS.article;
       const { vol } = inferSeries(d);
       const tag = d.code || (vol > 0 ? `Tập ${String(vol).padStart(2, '0')}` : `${cat.icon} ${(d.ext || 'VB').toUpperCase()}`);
-      return `<div class="cat-row ${playing ? 'now' : ''}" data-id="${esc(d.id)}">
-        <span class="cat-tag" title="${esc(tag)}">${esc(tag)}</span>
+      return `<div class="cat-row ${playing ? 'now' : ''} ${isSel ? 'is-sel' : ''}" data-id="${esc(d.id)}">
+        <span class="cat-tag" title="${esc(tag)}">${this.selectMode ? (isSel ? '✓ Đã chọn' : '○ Chọn') : esc(tag)}</span>
         <div class="cat-main">
           <div class="cat-t">${fq ? highlightMatch(d.title, this.query) : esc(d.title)}</div>
-          <div class="cat-s">${esc(d.sub || cat.label)}</div>
+          <div class="cat-s">${esc(d.sub || guessDocType(d) || cat.label)}</div>
         </div>
         <div class="cat-dur">~${fmtDur((d.chars || 0) / CHARS_PER_SEC)}<br><b>${d.finished ? '100%' : pct + '%'}</b></div>
-        <button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>
+        ${this.selectMode ? `<span class="sel-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : `<button class="icon-btn doc-more" data-doc-menu="${esc(d.id)}" aria-label="Tuỳ chọn"><svg><use href="#i-more"/></svg></button>`}
       </div>`;
     }).join('')}</div>`;
+  },
+  renderSmartKhos(allDocs, curShelf) {
+    const el = $('#smart-khos');
+    if (!el) return;
+    if (!allDocs.length) { el.hidden = true; el.innerHTML = ''; return; }
+    const entries = Object.entries(CATS).map(([k, c]) => {
+      const arr = allDocs.filter((d) => guessCat(d) === k);
+      const sec = arr.reduce((a, x) => a + (x.chars || 0) / CHARS_PER_SEC, 0);
+      return { k, c, cnt: arr.length, sec };
+    }).filter((x) => x.cnt > 0);
+    if (entries.length <= 1 && !CATS[curShelf]) { el.hidden = true; el.innerHTML = ''; return; }
+    el.hidden = false;
+    el.innerHTML = entries.map(({ k, c, cnt, sec }) => `
+      <button type="button" class="kho-card ${curShelf === k ? 'on' : ''}" data-kho="${k}" title="${esc(c.label)}">
+        <span class="kho-ico">${c.icon}</span>
+        <span class="kho-body">
+          <div class="kho-name">${esc(c.short)}</div>
+          <div class="kho-sub">${cnt} tài liệu · ~${fmtDur(sec)}</div>
+        </span>
+      </button>`).join('');
+  },
+  renderSelectHelper(allDocs, shownDocs) {
+    const box = $('#select-helper');
+    if (!box) return;
+    if (!this.selectMode || !allDocs.length) { box.hidden = true; box.innerHTML = ''; return; }
+    const autoUnread = allDocs.filter((d) => d.auto_added && !d.finished && !(d.pos > 0) && !d.fav);
+    const doneDocs = allDocs.filter((d) => d.finished && !d.fav);
+    const shortDocs = allDocs.filter((d) => ((d.chars || 0) / CHARS_PER_SEC) < 300 && !d.fav);
+    box.hidden = false;
+    box.innerHTML = `
+      <div style="font-size:13px;font-weight:700">🗑️ Chạm vào các tài liệu cần xoá hoặc chuyển kho (sách ghim ⭐ Trọng tâm được bảo vệ khỏi chọn nhanh):</div>
+      <div class="sel-chips">
+        <button type="button" class="sel-chip" data-qsel="shown">☑️ Chọn đang hiện (${shownDocs.length})</button>
+        ${autoUnread.length ? `<button type="button" class="sel-chip" data-qsel="auto_unread">🆕 Tự động mới về chưa nghe (${autoUnread.length})</button>` : ''}
+        ${doneDocs.length ? `<button type="button" class="sel-chip" data-qsel="done">✔ Đã nghe xong (${doneDocs.length})</button>` : ''}
+        ${shortDocs.length ? `<button type="button" class="sel-chip" data-qsel="short">📄 Bài ngắn &lt;5 phút (${shortDocs.length})</button>` : ''}
+        ${this.selected.size ? '<button type="button" class="sel-chip" data-qsel="none">↺ Bỏ chọn hết</button>' : ''}
+      </div>`;
   },
   async render() {
     if (!DB.db) return;
     const allDocs = await DB.all('docs');
+    const allIds = new Set(allDocs.map((d) => d.id));
+    for (const id of [...this.selected]) if (!allIds.has(id)) this.selected.delete(id);
+    if (!allDocs.length && this.selectMode) this.selectMode = false;
+
     const hasAny = allDocs.length > 0;
     $('#lib-empty').hidden = hasAny;
     $('#lib-shelves').hidden = !hasAny;
     $('#lib-toolbar').hidden = !hasAny;
-    const orgBtn = $('#btn-organize');
+    const orgBtn = $('#btn-organize'), mngBtn = $('#btn-manage-docs');
     if (orgBtn) orgBtn.hidden = !hasAny;
+    if (mngBtn) mngBtn.hidden = !hasAny;
+    this.updateBatchBar();
 
     const seriesCounts = new Map();
     for (const d of allDocs) {
@@ -808,30 +952,42 @@ const Library = {
       if (s) seriesCounts.set(s, (seriesCounts.get(s) || 0) + 1);
     }
     const multiSeriesCnt = [...seriesCounts.values()].filter((n) => n >= 2).length;
+    const activeKhoCnt = new Set(allDocs.map((d) => guessCat(d))).size;
     const totalSec = allDocs.reduce((a, d) => a + (d.chars || 0) / CHARS_PER_SEC, 0);
     $('#lib-count').textContent = hasAny
-      ? `${allDocs.length} đầu tài liệu${multiSeriesCnt ? ` · ${multiSeriesCnt} bộ sách` : ''} · ~${fmtDur(totalSec)}`
+      ? `${allDocs.length} đầu tài liệu · ${activeKhoCnt} kho thông minh${multiSeriesCnt ? ` · ${multiSeriesCnt} bộ/hồ sơ` : ''} · ~${fmtDur(totalSec)}`
       : '';
-    if (!hasAny) { $('#doc-list').innerHTML = ''; if ($('#lib-spotlight')) $('#lib-spotlight').hidden = true; return; }
+    if (!hasAny) {
+      $('#doc-list').innerHTML = '';
+      if ($('#smart-khos')) $('#smart-khos').hidden = true;
+      if ($('#select-helper')) $('#select-helper').hidden = true;
+      if ($('#lib-spotlight')) $('#lib-spotlight').hidden = true;
+      return;
+    }
 
-    // Hệ thống Kệ & Tủ chuyên ngành khoa học
+    // Hệ thống Kệ lọc nhanh & 7 Kho thông minh
     const shelfDefs = [
       ['all', '🗂️ Toàn bộ kho'],
       ['auto', '🆕 Tự động mới về'],
-      ['series', '📦 Bộ sách · Hồ sơ'],
-      ['reading', '▶ Đang nghiên cứu'],
+      ['reading', '▶ Đang nghe dở'],
       ['fav', '⭐ Trọng tâm'],
-      ['theory', '🏛️ Lý luận · Tư tưởng'],
-      ['law', '⚖️ Nghị quyết · Luật'],
+      ['series', '📦 Bộ sách · Hồ sơ'],
+      ['party', '🚩 Văn kiện Đảng'],
+      ['theory', '🏛️ Lý luận · Kinh điển'],
+      ['law', '⚖️ Luật · Chính sách'],
+      ['defense', '🛡️ Quân sự · Quốc phòng'],
       ['study', '🎓 Học tập · Ôn thi'],
       ['book', '📚 Sách · Chuyên khảo'],
-      ['article', '📄 Bài viết'],
-      ['dl', '✔ Ngoại tuyến'],
+      ['article', '📄 Bài viết · Tin tức'],
+      ['done', '✔ Đã nghe xong'],
+      ['dl', '⬇ Ngoại tuyến'],
     ];
     let curShelf = S.libShelf || 'all';
     if (curShelf !== 'all' && !allDocs.some((d) => this.matchShelf(d, curShelf, seriesCounts))) {
       curShelf = 'all'; S.libShelf = 'all'; saveSettings();
     }
+    this.renderSmartKhos(allDocs, curShelf);
+
     $('#lib-shelves').innerHTML = shelfDefs
       .map(([k, label]) => [k, label, allDocs.filter((d) => this.matchShelf(d, k, seriesCounts)).length])
       .filter(([k, , cnt]) => k === 'all' || cnt > 0 || k === curShelf)
@@ -850,6 +1006,8 @@ const Library = {
 
     let docs = allDocs.filter((d) => this.matchShelf(d, curShelf, seriesCounts) && this.matchQuery(d, fq));
     this.sortDocs(docs, sortBy, curShelf, fq);
+    this.lastShownDocs = docs;
+    this.renderSelectHelper(allDocs, docs);
 
     const list = $('#doc-list');
     if (!docs.length) {
@@ -958,8 +1116,8 @@ const Library = {
           <div class="stat-box"><b>${res.repaired_encoding}</b><span>Sửa font cũ</span></div>
           <div class="stat-box"><b>${res.recataloged}</b><span>Chuẩn biên mục</span></div>
         </div>
-        <p class="note">✅ Đã tự động phân chia vào <b>5 Tủ chuyên ngành</b>, gom các <b>Bộ sách nhiều tập</b> theo đúng thứ tự Tập 1 → N, rút trích số hiệu văn bản pháp quy và khôi phục tiếng Việt chuẩn Unicode.</p>
-        <div class="sum-sec"><h4>🗂️ Cấu trúc Kho sách hiện tại</h4>${cabSummary}</div>
+        <p class="note">✅ Đã tự động nhận diện loại hình tài liệu và phân bổ về <b>7 Kho thông minh chuyên biệt</b> (Văn kiện Đảng, Lý luận · Kinh điển, Luật · Chính sách, Quân sự · Quốc phòng, Học tập · Ôn thi, Sách, Bài viết), gom Bộ sách/Hồ sơ và sửa font cũ sang Unicode.</p>
+        <div class="sum-sec"><h4>🗂️ Cấu trúc các Kho thông minh hiện tại</h4>${cabSummary}</div>
         ${res.duplicates_found > 0 ? `<div class="sum-sec">
           <h4>🧹 Phát hiện ${res.duplicates_found} bản tải lên bị trùng lặp</h4>
           <p class="note">Hệ thống phát hiện có tài liệu được tải lên nhiều lần trùng tên và nội dung. Bấm nút bên dưới để gộp gọn lại (tự động giữ bản có tiến độ nghe & đánh dấu cao nhất).</p>
@@ -1011,7 +1169,7 @@ const Library = {
     const bmCnt = Array.isArray(d.bookmarks) ? d.bookmarks.length : 0;
     const isDl = Offline.job?.id === id && !Offline.job?.cancelled;
     const body = Sheet.open(d.title, `
-      <div class="field"><label>Tủ chuyên ngành trong kho sách</label>
+      <div class="field"><label>Kho thông minh chứa tài liệu này</label>
         <div class="shelves" style="flex-wrap:wrap;padding-bottom:2px">${Object.entries(CATS).map(([k, c]) =>
           `<button type="button" class="shelf-chip ${k === cat ? 'on' : ''}" data-cat="${k}">${c.icon} ${c.short}</button>`).join('')}</div></div>
       <button class="menu-item" id="dm-series"><svg><use href="#i-list"/></svg>📁 ${series ? `Bộ sách: ${esc(series)}${vol ? ` (Tập ${vol})` : ''} · Đổi` : 'Xếp vào Bộ sách / Hồ sơ chuyên đề'}</button>
@@ -1066,14 +1224,96 @@ const Library = {
   async remove(id) {
     const d = await DB.get('docs', id);
     const scopeTxt = API.role === 'guest' ? 'khỏi kho riêng trên thiết bị này' : 'khỏi kho sách (trên mọi thiết bị của bạn)';
-    if (!d || !confirm(`Xoá "${d.title}" ${scopeTxt}?`)) return;
+    if (!d || !confirm(`Xoá "${d.title}" ${scopeTxt}?`)) return false;
     if (Offline.job?.id === id) Offline.cancel();
     if (Reader.meta?.id === id) { P.pause(); P.reset(); Reader.meta = null; MiniPlayer.update(); }
+    this.selected.delete(id);
     await DB.del('docs', id); await DB.del('contents', id); await DB.delPrefix('audio', id + '|');
     if (API.role !== 'guest') {
       try { await API.req(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch (_) { /* */ }
     }
-    this.render();
+    await this.render();
+    toast('🗑️ Đã xoá tài liệu khỏi kho sách');
+    return true;
+  },
+  async batchRemove(ids) {
+    if (!ids.length) return;
+    const scopeTxt = API.role === 'guest' ? 'khỏi kho riêng trên thiết bị này' : 'khỏi kho sách của bạn (văn bản tự động bị xoá sẽ không tự tải lại nữa)';
+    if (!confirm(`Xoá vĩnh viễn ${ids.length} tài liệu đã chọn ${scopeTxt}?`)) return;
+    for (const id of ids) {
+      if (Offline.job?.id === id) Offline.cancel();
+      if (Reader.meta?.id === id) { P.pause(); P.reset(); Reader.meta = null; MiniPlayer.update(); }
+      this.selected.delete(id);
+      await DB.del('docs', id); await DB.del('contents', id); await DB.delPrefix('audio', id + '|');
+    }
+    if (API.role !== 'guest') {
+      try { await API.json('/api/library/batch-delete', { json: { ids } }); } catch (_) { /* */ }
+    }
+    this.selectMode = false;
+    this.updateBatchBar();
+    await this.render();
+    toast(`🗑️ Đã xoá gọn ${ids.length} tài liệu khỏi kho sách`);
+  },
+  async openBatchMoveSheet(ids) {
+    if (!ids.length) return;
+    const allDocs = await DB.all('docs');
+    const existingSeries = [...new Set(allDocs.map((x) => inferSeries(x).series).filter(Boolean))].sort(VI_COLLATOR.compare);
+    let pickedCat = '';
+    const body = Sheet.open(`📁 Chuyển ${ids.length} tài liệu đã chọn`, `
+      <div class="field"><label>1. Chọn Kho thông minh muốn chuyển đến</label>
+        <div class="shelves" style="flex-wrap:wrap">${Object.entries(CATS).map(([k, c]) =>
+          `<button type="button" class="shelf-chip" data-bcat="${k}">${c.icon} ${esc(c.short)}</button>`).join('')}</div>
+      </div>
+      <div class="field"><label>2. Hoặc gom vào Bộ sách / Hồ sơ chuyên đề (không bắt buộc)</label>
+        ${existingSeries.length ? `<div class="shelves" style="flex-wrap:wrap;margin-bottom:8px">${existingSeries.map((s) =>
+          `<button type="button" class="shelf-chip" data-bser="${esc(s)}">📦 ${esc(s)}</button>`).join('')}</div>` : ''}
+        <input type="text" id="bmv-series" placeholder="Nhập tên Bộ sách / Hồ sơ (để trống nếu giữ nguyên)">
+      </div>
+      <div class="row-btns" style="margin-top:12px">
+        <button type="button" class="btn primary" id="bmv-apply">Lưu chuyển kho</button>
+        <button type="button" class="btn ghost" id="bmv-unseries">Tách rời khỏi Bộ/Hồ sơ</button>
+      </div>`);
+
+    body.addEventListener('click', (e) => {
+      const cb = e.target.closest('[data-bcat]');
+      if (cb) {
+        pickedCat = cb.dataset.bcat;
+        body.querySelectorAll('[data-bcat]').forEach((x) => x.classList.toggle('on', x === cb));
+        return;
+      }
+      const sb = e.target.closest('[data-bser]');
+      if (sb) {
+        body.querySelector('#bmv-series').value = sb.dataset.bser;
+        body.querySelectorAll('[data-bser]').forEach((x) => x.classList.toggle('on', x === sb));
+      }
+    });
+
+    const applyMove = async (seriesOverride = undefined) => {
+      const serVal = seriesOverride !== undefined ? seriesOverride : body.querySelector('#bmv-series').value.trim();
+      const sendSeries = seriesOverride !== undefined ? seriesOverride : (serVal ? serVal : null);
+      if (!pickedCat && sendSeries === null) return toast('Hãy chọn một Kho thông minh hoặc nhập tên Bộ sách / Hồ sơ');
+      const now = Date.now();
+      for (const id of ids) {
+        const d = await DB.get('docs', id);
+        if (!d) continue;
+        if (pickedCat) { d.cat = pickedCat; d.cat_manual = true; d.dtype = ''; d.dtype = guessDocType(d); }
+        if (sendSeries !== null) { d.series = sendSeries; d.series_manual = true; if (!sendSeries) d.vol = 0; }
+        d.updated = now;
+        Cover.invalidate(id);
+        await DB.put('docs', d);
+      }
+      if (API.role !== 'guest') {
+        try { await API.json('/api/library/batch-move', { json: { ids, cat: pickedCat || null, series: sendSeries } }); } catch (_) { /* */ }
+      }
+      Sheet.close();
+      this.selectMode = false;
+      this.selected.clear();
+      this.updateBatchBar();
+      await this.render();
+      toast(`📁 Đã chuyển ${ids.length} tài liệu sang kho mới`);
+    };
+    body.querySelector('#bmv-apply').onclick = () => applyMove();
+    body.querySelector('#bmv-unseries').onclick = () => applyMove('');
   },
   /** Lưu tài liệu vừa trích xuất vào thiết bị hiện tại. */
   async saveFromServer(meta, doc) {
@@ -1084,6 +1324,33 @@ const Library = {
 };
 
 $('#btn-organize').onclick = () => Library.organizeSheet();
+$('#btn-manage-docs').onclick = () => Library.toggleSelectMode();
+$('#batch-del').onclick = () => Library.batchRemove([...Library.selected]);
+$('#batch-move').onclick = () => Library.openBatchMoveSheet([...Library.selected]);
+$('#smart-khos').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-kho]'); if (!b) return;
+  const next = S.libShelf === b.dataset.kho ? 'all' : b.dataset.kho;
+  S.libShelf = next; saveSettings(); Library.render();
+});
+$('#select-helper').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-qsel]'); if (!b) return;
+  const kind = b.dataset.qsel;
+  if (kind === 'none') {
+    Library.selected.clear();
+  } else if (kind === 'shown') {
+    for (const d of Library.lastShownDocs) Library.selected.add(d.id);
+  } else {
+    const allDocs = await DB.all('docs');
+    for (const d of allDocs) {
+      if (d.fav) continue; // bảo vệ tài liệu ghim Trọng tâm
+      if (kind === 'auto_unread' && d.auto_added && !d.finished && !(d.pos > 0)) Library.selected.add(d.id);
+      else if (kind === 'done' && d.finished) Library.selected.add(d.id);
+      else if (kind === 'short' && ((d.chars || 0) / CHARS_PER_SEC) < 300) Library.selected.add(d.id);
+    }
+  }
+  Library.updateBatchBar();
+  Library.render();
+});
 $('#lib-views').addEventListener('click', (e) => {
   const b = e.target.closest('[data-lview]'); if (!b) return;
   S.libView = b.dataset.lview; saveSettings(); Library.render();
@@ -1195,6 +1462,20 @@ $('#lib-sort').onchange = (e) => {
 $('#doc-list').addEventListener('click', async (e) => {
   const menu = e.target.closest('[data-doc-menu]');
   if (menu) { e.stopPropagation(); Library.openMenu(menu.dataset.docMenu); return; }
+  const sSel = e.target.closest('[data-series-sel]');
+  if (sSel) {
+    e.stopPropagation();
+    const name = sSel.dataset.seriesSel;
+    const allDocs = await DB.all('docs');
+    const vols = allDocs.filter((d) => inferSeries(d).series === name);
+    const allChecked = vols.length > 0 && vols.every((v) => Library.selected.has(v.id));
+    for (const v of vols) {
+      if (allChecked) Library.selected.delete(v.id); else Library.selected.add(v.id);
+    }
+    Library.updateBatchBar();
+    Library.render();
+    return;
+  }
   const sPlay = e.target.closest('[data-series-play]');
   if (sPlay) {
     e.stopPropagation();
@@ -1213,6 +1494,10 @@ $('#doc-list').addEventListener('click', async (e) => {
   }
   const card = e.target.closest('[data-id]');
   if (!card) return;
+  if (Library.selectMode) {
+    Library.toggleSelectId(card.dataset.id);
+    return;
+  }
   if (Reader.meta?.id === card.dataset.id) Reader.show(); else Reader.open(card.dataset.id);
 });
 
@@ -3346,7 +3631,8 @@ $('#rd-more').onclick = () => {
       </div>
       <p class="note">Lưu giọng đọc vào máy để nghe khi không có mạng. 1 giờ nghe ≈ 22 MB.</p></div>
     <button class="menu-item" id="m-export"><svg><use href="#i-upload"/></svg>Xuất file MP3 (gửi cho người khác)</button>
-    <button class="menu-item" id="m-restart"><svg><use href="#i-prev"/></svg>Nghe lại từ đầu</button>`);
+    <button class="menu-item" id="m-restart"><svg><use href="#i-prev"/></svg>Nghe lại từ đầu</button>
+    ${Reader.shareSig ? '' : '<button class="menu-item" id="m-del-doc" style="color:var(--danger)"><svg><use href="#i-trash"/></svg>Xoá tài liệu này khỏi kho sách</button>'}`);
   body.addEventListener('click', (e) => {
     const f = e.target.closest('[data-fs]');
     if (f) { S.fs = clamp(S.fs + +f.dataset.fs, 14, 30); saveSettings(); applyTheme(); }
@@ -3401,6 +3687,13 @@ $('#rd-more').onclick = () => {
   const dd = body.querySelector('#m-dl-del');
   if (dd) dd.onclick = async () => { if (confirm('Xoá bản tải về của tài liệu này?')) { await Offline.remove(Reader.meta.id); Sheet.close(); toast('Đã xoá bản tải về'); } };
   body.querySelector('#m-restart').onclick = () => { Sheet.close(); if (Reader.meta) Reader.meta.finished = false; P.jump(0); };
+  const delDocBtn = body.querySelector('#m-del-doc');
+  if (delDocBtn) delDocBtn.onclick = async () => {
+    const id = Reader.meta?.id;
+    if (!id) return;
+    Sheet.close();
+    if (await Library.remove(id)) Library.show();
+  };
 };
 
 function themeCtl() {
