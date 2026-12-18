@@ -215,14 +215,14 @@ async def health():
 
 @app.get("/api/manifest.webmanifest")
 async def dynamic_manifest(mode: str = ""):
-    """Khi người nhận link #cong-cu bấm 'Thêm vào MH chính' trên iPhone/Android, biểu tượng màn hình chính sẽ mở thẳng vào kho riêng của họ mà không hỏi mật khẩu chủ kho."""
-    start = "./#cong-cu" if mode == "guest" else "./"
+    """Khi người nhận link /congcu bấm 'Thêm vào MH chính' trên iPhone/Android, biểu tượng màn hình chính sẽ mở thẳng vào /congcu độc lập."""
+    is_cc = mode in ("guest", "congcu")
     data = {
         "name": "Nghe Tài Liệu",
         "short_name": "Nghe TL",
         "description": "Tải lên Word, PDF, sách EPUB và nghe AI đọc giọng tiếng Việt tự nhiên.",
-        "start_url": start,
-        "scope": "./",
+        "start_url": "/congcu" if is_cc else "/",
+        "scope": "/",
         "display": "standalone",
         "orientation": "portrait",
         "background_color": "#0f1117",
@@ -1009,14 +1009,23 @@ async def export_download(jid: str, t: str = ""):
     return FileResponse(job["file"], media_type="audio/mpeg", filename=job["filename"])
 
 
-# ----------------------------------------------------------------------------- static
+# ----------------------------------------------------------------------------- static & đường dẫn /congcu tách biệt
+@app.get("/congcu")
+@app.get("/congcu/")
+@app.get("/cong-cu")
+@app.get("/cong-cu/")
+async def congcu_entry():
+    """Đường dẫn công cụ chia sẻ độc lập hoàn toàn (/congcu) dành cho người khác dùng riêng, tách rời 100% khỏi đường dẫn gốc (/) của chủ kho."""
+    return FileResponse(STATIC / "index.html", media_type="text/html")
+
+
 @app.middleware("http")
 async def no_cache_shell(request: Request, call_next):
     resp = await call_next(request)
     # Gắn chữ ký xác thực ứng dụng để Service Worker và trình duyệt phân biệt với trang chờ "WELCOME TO RENDER" khi máy chủ đang thức dậy
     resp.headers["X-App"] = "nghe-tai-lieu"
-    p = request.url.path
-    if p == "/" or p.endswith((".html", ".js", ".css", ".webmanifest")):
+    p = request.url.path.rstrip("/") or "/"
+    if p in ("/", "/congcu", "/cong-cu") or p.endswith((".html", ".js", ".css", ".webmanifest")):
         resp.headers["Cache-Control"] = "no-cache"
     return resp
 

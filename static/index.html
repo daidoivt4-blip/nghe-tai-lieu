@@ -10,13 +10,13 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Nghe Tài Liệu">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icons/icon-192.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Noto+Serif:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -51,25 +51,17 @@
   </defs>
 </svg>
 
-<!-- ============== ĐĂNG NHẬP ============== -->
+<!-- ============== ĐĂNG NHẬP (RIÊNG CHỦ KHO TẠI /) ============== -->
 <section id="view-login" class="view" hidden>
   <div class="login-card">
     <div class="logo-big"><svg><use href="#i-headphones"/></svg></div>
     <h1>Nghe Tài Liệu</h1>
-    <p class="muted" id="login-sub">Nhập mật khẩu kho sách của bạn</p>
+    <p class="muted" id="login-sub">Nhập mật khẩu để mở kho tài liệu của bạn</p>
     <form id="login-form">
-      <input id="login-user" type="text" autocomplete="username" placeholder="Tên tài khoản riêng (bỏ trống nếu là chủ kho)" hidden>
-      <input id="login-pw" type="password" autocomplete="current-password" placeholder="Mật khẩu" required>
-      <button class="btn primary block" type="submit">Vào nghe</button>
+      <input id="login-pw" type="password" autocomplete="current-password" placeholder="Mật khẩu chủ kho" required>
+      <button class="btn primary block" type="submit">Vào kho của tôi</button>
       <p id="login-err" class="err" hidden></p>
     </form>
-    <button type="button" class="link-btn" id="login-mode-tog">Đăng nhập bằng tài khoản riêng đã tạo →</button>
-    <div class="login-alt" id="login-guest-box">
-      <div class="login-sep"><span>Bạn được chia sẻ công cụ này?</span></div>
-      <button type="button" class="btn primary-soft block" id="btn-guest-go">🚀 Dùng ngay công cụ (Kho trống độc lập)</button>
-      <button type="button" class="btn ghost block" id="btn-space-reg">✨ Tạo tài khoản riêng (Đồng bộ ĐT ↔ Máy tính)</button>
-      <p class="note" style="margin:4px 0 0;font-size:12.2px">Kho sách của mỗi người tách biệt hoàn toàn 100%, không ai nhìn thấy tài liệu của ai.</p>
-    </div>
   </div>
 </section>
 
@@ -246,6 +238,6 @@
 <div id="toast" class="toast" hidden></div>
 <audio id="audio" preload="auto" playsinline></audio>
 <audio id="bg-audio" loop preload="auto" playsinline></audio>
-<script src="app.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

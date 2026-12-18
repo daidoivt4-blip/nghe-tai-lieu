@@ -30,6 +30,16 @@ function fmtDate(ts) {
   return d.toLocaleDateString('vi-VN');
 }
 
+/* ------------------------------------------------------------- tách biệt 2 đường dẫn (/) và (/congcu) */
+if (!/^\/cong-?cu(\/|$)/i.test(location.pathname) && (/^#(cong-?cu|tool|dung-rieng)\b/i.test(location.hash) || /[?&]cong-?cu\b/i.test(location.search))) {
+  history.replaceState(null, '', '/congcu');
+} else if (/^\/cong-?cu\/?$/i.test(location.pathname) && location.pathname !== '/congcu') {
+  history.replaceState(null, '', '/congcu' + location.hash);
+}
+const IS_CONGCU = /^\/cong-?cu(\/|$)/i.test(location.pathname);
+const SETTINGS_KEY = IS_CONGCU ? 'nt_cc_settings' : 'nt_settings';
+const HOT_KEYS_KEY = IS_CONGCU ? 'nt_cc_hot_keys' : 'nt_hot_keys';
+
 /* ------------------------------------------------------------- settings */
 const S = Object.assign(
   {
@@ -38,7 +48,7 @@ const S = Object.assign(
     libShelf: 'all', libSort: 'scientific', libView: 'grouped',
     dualVoice: false, headVoice: '', tone: 'normal', bgSound: 'off', bgVol: 0.14,
   },
-  JSON.parse(localStorage.getItem('nt_settings') || '{}')
+  JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')
 );
 
 /** Bỏ dấu tiếng Việt để tìm kiếm nhanh cả có dấu lẫn không dấu. */
@@ -141,7 +151,7 @@ function inferSeries(d) {
   if (ms) return { series: ms[1].trim(), vol: +ms[2] };
   return { series: '', vol: +d?.vol || 0 };
 }
-function saveSettings() { localStorage.setItem('nt_settings', JSON.stringify(S)); }
+function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(S)); }
 function applyTheme() {
   let t = S.theme;
   if (t === 'auto') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -153,13 +163,48 @@ function applyTheme() {
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
 applyTheme();
 
-/* ------------------------------------------------------------- API */
+/* ------------------------------------------------------------- API (cách ly phiên hoàn toàn giữa / và /congcu) */
+function _loadInitialAuth() {
+  if (IS_CONGCU) {
+    let tok = localStorage.getItem('nt_cc_token') || '';
+    let uid = localStorage.getItem('nt_cc_uid') || 'congcu';
+    let role = localStorage.getItem('nt_cc_role') || 'guest';
+    let userName = localStorage.getItem('nt_cc_uname') || '';
+    if (!tok) {
+      const legacy = localStorage.getItem('nt_token') || '';
+      if (legacy.startsWith('guest.') || legacy.startsWith('sp.')) {
+        tok = legacy;
+        role = legacy.startsWith('sp.') ? 'user' : 'guest';
+        uid = role === 'user' ? (localStorage.getItem('nt_uid') || 'congcu') : 'congcu';
+        userName = localStorage.getItem('nt_uname') || '';
+        localStorage.setItem('nt_cc_token', tok);
+        localStorage.setItem('nt_cc_uid', uid);
+        localStorage.setItem('nt_cc_role', role);
+        localStorage.setItem('nt_cc_uname', userName);
+      }
+    }
+    if (role === 'owner') { tok = ''; uid = 'congcu'; role = 'guest'; userName = ''; }
+    return { token: tok, uid, role, userName };
+  }
+  // Đường dẫn gốc (/): CHỈ dành riêng cho chủ sở hữu, bỏ qua mọi token khách/tài khoản phụ
+  let ownerTok = localStorage.getItem('nt_owner_token') || '';
+  if (!ownerTok) {
+    const legacy = localStorage.getItem('nt_token') || '';
+    const legacyRole = localStorage.getItem('nt_role') || 'owner';
+    if (legacy && !legacy.startsWith('guest.') && !legacy.startsWith('sp.') && legacyRole === 'owner') {
+      ownerTok = legacy;
+      localStorage.setItem('nt_owner_token', ownerTok);
+    }
+  }
+  return { token: ownerTok, uid: 'owner', role: 'owner', userName: 'Chủ sở hữu' };
+}
+const _INIT_AUTH = _loadInitialAuth();
 let CONFIG = { voices: [], password_required: false, default_voice: 'vi-VN-HoaiMyNeural' };
 const API = {
-  token: localStorage.getItem('nt_token') || '',
-  uid: localStorage.getItem('nt_uid') || 'owner',
-  role: localStorage.getItem('nt_role') || 'owner',
-  userName: localStorage.getItem('nt_uname') || '',
+  token: _INIT_AUTH.token,
+  uid: _INIT_AUTH.uid,
+  role: _INIT_AUTH.role,
+  userName: _INIT_AUTH.userName,
   _lastWarm: Date.now(),
   _wakePromise: null,
   _wakeNotified: 0,
@@ -217,7 +262,15 @@ const API = {
     }
 
     this._lastWarm = Date.now();
-    if (res.status === 401 && !opts.noAuthRedirect) { showLogin(); throw new Error('Cần đăng nhập'); }
+    if (res.status === 401 && !opts.noAuthRedirect) {
+      if (IS_CONGCU) {
+        await ensureCongCuGuest();
+        res = await doFetch();
+      } else {
+        showLogin();
+        throw new Error('Cần đăng nhập');
+      }
+    }
     if (!res.ok) {
       let msg = `Lỗi máy chủ (${res.status})`;
       try { msg = (await res.json()).detail || msg; } catch (_) { /* */ }
@@ -261,7 +314,10 @@ const DB = {
     }
   },
   open(uid = API.uid) {
-    const dbName = (!uid || uid === 'owner') ? 'nghe-tai-lieu' : ('nghe-tai-lieu-' + uid);
+    // Tách biệt tuyệt đối 2 cơ sở dữ liệu IndexedDB giữa đường dẫn gốc (/) và đường dẫn chia sẻ (/congcu)
+    const dbName = IS_CONGCU
+      ? ((!uid || uid === 'guest' || uid === 'congcu' || uid === 'owner') ? 'nghe-tai-lieu-congcu' : ('nghe-tai-lieu-cc-' + uid))
+      : 'nghe-tai-lieu';
     if (this.db && this.name === dbName) return Promise.resolve();
     this.close();
     return new Promise((res, rej) => {
@@ -435,11 +491,11 @@ $('#sheet-backdrop').onclick = () => Sheet.close();
 function syncManifestForRole() {
   const link = document.querySelector('link[rel="manifest"]');
   if (!link) return;
-  const href = API.role === 'guest' ? '/api/manifest.webmanifest?mode=guest' : 'manifest.webmanifest';
+  const href = IS_CONGCU ? '/api/manifest.webmanifest?mode=congcu' : '/manifest.webmanifest';
   if (link.getAttribute('href') !== href) link.setAttribute('href', href);
 }
 
-/* ------------------------------------------------------------- login & quản lý phiên tách biệt */
+/* ------------------------------------------------------------- login & quản lý phiên tách biệt tuyệt đối giữa / và /congcu */
 async function setAuthSession(r) {
   if (typeof Offline !== 'undefined' && Offline.job) Offline.cancel();
   if (typeof P !== 'undefined' && P.reset) P.reset();
@@ -448,14 +504,24 @@ async function setAuthSession(r) {
   clearTimeout(Sync.timer);
   Cover.cache.clear();
 
-  API.token = r.token || '';
-  API.uid = r.uid || 'owner';
-  API.role = r.role || 'owner';
-  API.userName = r.name || '';
-  localStorage.setItem('nt_token', API.token);
-  localStorage.setItem('nt_uid', API.uid);
-  localStorage.setItem('nt_role', API.role);
-  localStorage.setItem('nt_uname', API.userName);
+  if (IS_CONGCU) {
+    const role = r.role === 'user' ? 'user' : 'guest';
+    const uid = role === 'user' ? (r.uid || 'congcu') : 'congcu';
+    API.token = r.token || '';
+    API.uid = uid;
+    API.role = role;
+    API.userName = r.name || '';
+    localStorage.setItem('nt_cc_token', API.token);
+    localStorage.setItem('nt_cc_uid', API.uid);
+    localStorage.setItem('nt_cc_role', API.role);
+    localStorage.setItem('nt_cc_uname', API.userName);
+  } else {
+    API.token = r.token || '';
+    API.uid = 'owner';
+    API.role = 'owner';
+    API.userName = 'Chủ sở hữu';
+    localStorage.setItem('nt_owner_token', API.token);
+  }
   syncManifestForRole();
 
   try { await DB.open(API.uid); } catch (_) { /* */ }
@@ -472,63 +538,54 @@ function clearAuthSession() {
   Cover.cache.clear();
 
   API.token = '';
-  API.uid = 'owner';
-  API.role = 'owner';
-  API.userName = '';
-  localStorage.removeItem('nt_token');
-  localStorage.removeItem('nt_uid');
-  localStorage.removeItem('nt_role');
-  localStorage.removeItem('nt_uname');
+  if (IS_CONGCU) {
+    API.uid = 'congcu';
+    API.role = 'guest';
+    API.userName = '';
+    localStorage.removeItem('nt_cc_token');
+    localStorage.removeItem('nt_cc_uid');
+    localStorage.removeItem('nt_cc_role');
+    localStorage.removeItem('nt_cc_uname');
+  } else {
+    API.uid = 'owner';
+    API.role = 'owner';
+    API.userName = '';
+    localStorage.removeItem('nt_owner_token');
+    const legacy = localStorage.getItem('nt_token') || '';
+    if (legacy && !legacy.startsWith('guest.') && !legacy.startsWith('sp.')) localStorage.removeItem('nt_token');
+  }
   syncManifestForRole();
   if (typeof Pronounce !== 'undefined' && Pronounce.loadLocal) Pronounce.loadLocal();
 }
 
+async function ensureCongCuGuest() {
+  const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
+  await setAuthSession({ token: r.token, uid: 'congcu', role: 'guest', name: 'Công cụ dùng riêng' });
+  return r;
+}
+
 function showLogin() {
+  if (IS_CONGCU) {
+    ensureCongCuGuest().then(() => Library.show()).catch(() => {});
+    return;
+  }
   P.pauseSilently?.();
   show('login');
-  setTimeout(() => {
-    const u = $('#login-user');
-    (u && !u.hidden ? u : $('#login-pw'))?.focus();
-  }, 50);
+  setTimeout(() => $('#login-pw')?.focus(), 50);
 }
-$('#login-mode-tog').onclick = () => {
-  const u = $('#login-user'), sub = $('#login-sub'), tog = $('#login-mode-tog');
-  const toSpace = u.hidden;
-  u.hidden = !toSpace;
-  if (!toSpace) u.value = '';
-  sub.textContent = toSpace ? 'Đăng nhập vào kho tài khoản riêng của bạn' : 'Nhập mật khẩu kho sách của bạn';
-  tog.textContent = toSpace ? '← Quay lại đăng nhập chủ kho bằng mật khẩu' : 'Đăng nhập bằng tài khoản riêng đã tạo →';
-  (toSpace ? u : $('#login-pw')).focus();
-};
 $('#login-form').onsubmit = async (e) => {
   e.preventDefault();
   const err = $('#login-err'); err.hidden = true;
   const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
-  const u = $('#login-user');
-  const username = (u && !u.hidden) ? u.value.trim() : '';
   try {
-    const r = await API.json('/api/login', { json: { username, password: $('#login-pw').value }, noAuthRedirect: true });
+    const r = await API.json('/api/login', { json: { password: $('#login-pw').value }, noAuthRedirect: true });
     await setAuthSession(r);
     $('#login-pw').value = '';
-    if (u) u.value = '';
     await Library.show();
   } catch (ex) {
     err.textContent = ex.message; err.hidden = false;
   } finally { btn.disabled = false; }
 };
-$('#btn-guest-go').onclick = async (e) => {
-  const btn = e.currentTarget; btn.disabled = true;
-  const err = $('#login-err'); err.hidden = true;
-  try {
-    const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
-    await setAuthSession(r);
-    await Library.show();
-    toast('👋 Đã mở kho riêng độc lập trên thiết bị này — hãy thêm tài liệu của bạn để nghe ngay!', 4800);
-  } catch (ex) {
-    err.textContent = ex.message; err.hidden = false;
-  } finally { btn.disabled = false; }
-};
-$('#btn-space-reg').onclick = () => ToolShare.openAccountSheet('reg');
 
 /* ============================================================= SYNC */
 const SERVER_FIELDS = [
@@ -1756,7 +1813,7 @@ const bgAudio = $('#bg-audio');
 /* ---------- Bộ đệm nóng trên máy (bấm ▶ phát ngay ~0,1s kể cả hôm sau mở lại) ---------- */
 const HotCache = {
   max: 48,
-  keys: JSON.parse(localStorage.getItem('nt_hot_keys') || '[]'),
+  keys: JSON.parse(localStorage.getItem(HOT_KEYS_KEY) || '[]'),
   key(docId, voice, tone, i) { return `~hot|${docId}|${voice}|${tone}|${String(i).padStart(6, '0')}`; },
   async get(docId, voice, tone, i) {
     if (!DB.db || !docId) return null;
@@ -1773,7 +1830,7 @@ const HotCache = {
         const old = this.keys.shift();
         if (old) DB.del('audio', old).catch(() => {});
       }
-      localStorage.setItem('nt_hot_keys', JSON.stringify(this.keys));
+      localStorage.setItem(HOT_KEYS_KEY, JSON.stringify(this.keys));
     } catch (_) { /* */ }
   },
 };
@@ -2900,6 +2957,10 @@ const Reader = {
   /** Quay ra thư viện: vẫn tiếp tục phát (như Spotify), hiện trình phát thu nhỏ. */
   close() {
     document.title = 'Nghe Tài Liệu';
+    if (this.shareSig && !IS_CONGCU && CONFIG.password_required && !API.token) {
+      location.href = '/congcu';
+      return;
+    }
     Library.show();
   },
 };
@@ -3263,7 +3324,7 @@ $('#rd-bm').onclick = () => Bookmarks.open();
 const Pronounce = {
   items: {},
   _re: null,
-  storageKey() { return (!API.uid || API.uid === 'owner') ? 'nt_pronounce' : ('nt_pronounce_' + API.uid); },
+  storageKey() { return IS_CONGCU ? ('nt_cc_pronounce_' + (API.uid || 'congcu')) : 'nt_pronounce'; },
   _rebuild() {
     const keys = Object.keys(this.items || {}).filter(Boolean).sort((a, b) => b.length - a.length);
     if (!keys.length) { this._re = null; return; }
@@ -4072,7 +4133,7 @@ $('#btn-scan').onclick = () => Scanner.open();
 const Stats = {
   data: { goal_min: 30, days: {} },
   unsentSec: 0,
-  storageKey() { return (!API.uid || API.uid === 'owner') ? 'nt_stats' : ('nt_stats_' + API.uid); },
+  storageKey() { return IS_CONGCU ? ('nt_cc_stats_' + (API.uid || 'congcu')) : 'nt_stats'; },
   loadLocal() {
     this.data = Object.assign({ goal_min: 30, days: {} }, JSON.parse(localStorage.getItem(this.storageKey()) || '{}'));
     this.unsentSec = 0;
@@ -4578,13 +4639,13 @@ $('#drive-bm').onclick = () => Bookmarks.quickToggle('yellow');
 const ToolShare = {
   toolUrl() {
     const isLocal = /^(localhost|127\.0\.0\.1)$/i.test(location.hostname);
-    const base = isLocal ? 'https://nghe-tai-lieu.onrender.com' : `${location.origin}${location.pathname.replace(/\/$/, '')}`;
-    return `${base}/#cong-cu`;
+    const base = isLocal ? 'https://nghe-tai-lieu.onrender.com' : location.origin;
+    return `${base}/congcu`;
   },
   renderSpaceBar() {
     const bar = $('#space-bar');
     if (!bar) return;
-    if (API.role === 'owner') {
+    if (!IS_CONGCU) {
       bar.hidden = true;
       bar.innerHTML = '';
       return;
@@ -4592,40 +4653,45 @@ const ToolShare = {
     bar.hidden = false;
     if (API.role === 'guest') {
       bar.innerHTML = `
-        <div><b>👋 Kho riêng trên thiết bị này</b> <span class="muted">· Tài liệu bạn thêm chỉ lưu trên máy bạn, tách biệt 100%</span></div>
+        <div><b>👋 Công cụ dùng riêng (/congcu)</b> <span class="muted">· Kho tài liệu độc lập 100% trên thiết bị của bạn</span></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="series-play" id="sp-bar-sync">🔐 Đồng bộ ĐT ↔ Máy tính</button>
-          <button type="button" class="series-tog" id="sp-bar-login">Đổi tài khoản</button>
+          <button type="button" class="series-tog" id="sp-bar-login">Đăng nhập TK riêng</button>
         </div>`;
       bar.querySelector('#sp-bar-sync').onclick = () => this.openAccountSheet('reg');
       bar.querySelector('#sp-bar-login').onclick = () => this.openAccountSheet('login');
     } else {
       bar.innerHTML = `
-        <div><b>👤 Kho riêng: ${esc(API.userName || API.uid)}</b> <span class="muted">· Đang đồng bộ độc lập giữa các máy của bạn</span></div>
-        <button type="button" class="series-tog" id="sp-bar-out">Đăng xuất</button>`;
-      bar.querySelector('#sp-bar-out').onclick = () => { clearAuthSession(); showLogin(); };
+        <div><b>👤 Kho riêng (/congcu): ${esc(API.userName || API.uid)}</b> <span class="muted">· Đang đồng bộ độc lập giữa các máy của bạn</span></div>
+        <button type="button" class="series-tog" id="sp-bar-out">Đăng xuất TK riêng</button>`;
+      bar.querySelector('#sp-bar-out').onclick = async () => {
+        clearAuthSession();
+        await ensureCongCuGuest();
+        await Library.show();
+        toast('Đã chuyển về kho riêng trên thiết bị này');
+      };
     }
   },
   open() {
     const url = this.toolUrl();
-    const isOwner = API.role === 'owner';
     const body = Sheet.open('🎁 Gửi công cụ cho người khác dùng riêng', `
       <p class="note" style="margin-top:0">
-        Gửi đường link bên dưới cho bạn bè, đồng nghiệp để họ sử dụng <b>công cụ Nghe Tài Liệu</b> với <b>kho sách trống hoàn toàn độc lập</b>:
+        Hai đường link nay đã được <b>tách biệt hoàn toàn 100%</b>. Gửi đường link có chữ <b>/congcu</b> bên dưới cho người khác để họ dùng riêng:
       </p>
       <div class="share-url-box" id="tool-share-url">${esc(url)}</div>
       <div class="row-btns" style="margin-top:10px">
-        <button type="button" class="btn primary" id="tool-copy-btn">📋 Sao chép link công cụ</button>
+        <button type="button" class="btn primary" id="tool-copy-btn">📋 Sao chép link /congcu</button>
         <button type="button" class="btn ghost" id="tool-native-share">📲 Gửi qua Zalo / Tin nhắn</button>
       </div>
+      ${!IS_CONGCU ? `<button type="button" class="btn primary-soft block" id="tool-test-tab" style="margin-top:8px">↗ Mở xem thử trang /congcu ở tab riêng (kho trống)</button>` : ''}
       <div class="sum-sec" style="margin-top:14px">
-        <h4>🔒 Cách ly dữ liệu tuyệt đối 100%</h4>
-        <div class="sum-chip">1️⃣ <b>Không gửi kèm tài liệu của bạn:</b> Người nhận mở link lên là một <b>kho trống mới tinh</b>, không nhìn thấy bất kỳ cuốn sách hay văn bản nào của bạn.</div>
-        <div class="sum-chip">2️⃣ <b>Không cần mật khẩu của bạn:</b> Người nhận bấm link là dùng ngay đầy đủ giọng đọc AI, quét sách, nghe Luật & Nghị quyết.</div>
-        <div class="sum-chip">3️⃣ <b>Tài liệu người khác thêm không liên quan đến bạn:</b> Ai tải file nào lên thì chỉ nằm ở kho riêng của người đó — tuyệt đối không xuất hiện trong kho của bạn.</div>
+        <h4>🔒 Tách biệt 2 đường link tuyệt đối</h4>
+        <div class="sum-chip">1️⃣ <b>Link của bạn (<code>/</code>):</b> Chỉ mở đúng kho tài liệu riêng của bạn (bảo vệ bằng mật khẩu của bạn).</div>
+        <div class="sum-chip">2️⃣ <b>Link chia sẻ (<code>/congcu</code>):</b> Mở thẳng vào công cụ trống cho người nhận dùng ngay không cần mật khẩu — kể cả bạn mở cả 2 link cùng lúc trên 1 máy cũng tách rời hoàn toàn, không bao giờ vào chung!</div>
+        <div class="sum-chip">3️⃣ <b>Không đụng chạm dữ liệu:</b> Người khác thêm hay xoá tài liệu bên <code>/congcu</code> tuyệt đối không liên quan đến kho của bạn.</div>
       </div>
-      ${!isOwner ? `<div class="field" style="margin-top:14px">
-        <label>Kho hiện tại của bạn</label>
+      ${IS_CONGCU ? `<div class="field" style="margin-top:14px">
+        <label>Đồng bộ trên trang /congcu</label>
         <button type="button" class="btn primary-soft block" id="tool-open-acc">
           ${API.role === 'guest' ? '🔐 Tạo tài khoản riêng để đồng bộ Điện thoại ↔ Máy tính' : `👤 Đang dùng tài khoản riêng: ${esc(API.userName)} · Đổi tài khoản`}
         </button>
@@ -4634,7 +4700,7 @@ const ToolShare = {
     body.querySelector('#tool-copy-btn').onclick = async () => {
       try {
         await navigator.clipboard.writeText(url);
-        toast('✅ Đã sao chép link công cụ! Bạn dán gửi qua Zalo cho người khác được ngay.', 4800);
+        toast('✅ Đã sao chép link /congcu! Bạn dán gửi qua Zalo cho người khác được ngay.', 4800);
       } catch (_) {
         toast('Hãy chạm giữ vào ô đường link để sao chép');
       }
@@ -4652,9 +4718,11 @@ const ToolShare = {
       }
       try {
         await navigator.clipboard.writeText(url);
-        toast('✅ Đã sao chép link công cụ để bạn dán vào Zalo / Tin nhắn!', 4800);
+        toast('✅ Đã sao chép link /congcu để bạn dán vào Zalo / Tin nhắn!', 4800);
       } catch (_) { /* */ }
     };
+    const testTab = body.querySelector('#tool-test-tab');
+    if (testTab) testTab.onclick = () => window.open('/congcu', '_blank');
     const accBtn = body.querySelector('#tool-open-acc');
     if (accBtn) accBtn.onclick = () => this.openAccountSheet(API.role === 'guest' ? 'reg' : 'login');
   },
@@ -4766,7 +4834,7 @@ $('#lib-settings').onclick = async () => {
     <p class="note">${modeDesc}
       ${API.role !== 'guest' && CONFIG.persistent === false ? '<br>⚠️ Máy chủ chưa có nơi lưu bền vững: thư viện trên máy chủ có thể mất khi máy chủ khởi động lại (bản trên thiết bị vẫn còn).' : ''}</p>
     <p class="note">Bản sao tài liệu và âm thanh tải về được lưu trên thiết bị này. ${storage}</p>
-    ${(CONFIG.password_required || API.token) ? `<button class="btn ghost block" id="do-logout">${API.role === 'guest' ? 'Thoát về màn hình đăng nhập' : 'Đăng xuất'}</button>` : ''}
+    ${(IS_CONGCU ? API.role === 'user' : (CONFIG.password_required || API.token)) ? `<button class="btn ghost block" id="do-logout">${IS_CONGCU ? 'Đăng xuất tài khoản riêng' : 'Đăng xuất'}</button>` : ''}
     <p class="note" style="text-align:center;margin-top:16px">Nghe Tài Liệu v${esc(CONFIG.version || '')}</p>`);
   bindVoicePicker(body);
   bindThemeCtl(body);
@@ -4782,11 +4850,20 @@ $('#lib-settings').onclick = async () => {
   const ib = body.querySelector('#do-install');
   if (ib) ib.onclick = async () => { installEvt.prompt(); await installEvt.userChoice; installEvt = null; Sheet.close(); };
   const lo = body.querySelector('#do-logout');
-  if (lo) lo.onclick = () => { clearAuthSession(); Sheet.close(); showLogin(); };
+  if (lo) lo.onclick = async () => {
+    clearAuthSession();
+    Sheet.close();
+    if (IS_CONGCU) { await ensureCongCuGuest(); await Library.show(); }
+    else showLogin();
+  };
 };
 
 /* ============================================================= BOOT */
 (async function boot() {
+  if (IS_CONGCU) {
+    const brand = $('.brand');
+    if (brand) brand.innerHTML = '<span class="brand-ico"><svg><use href="#i-headphones"/></svg></span>Nghe Tài Liệu <span class="badge dtype" style="margin-left:4px;font-size:11px">Dùng riêng</span>';
+  }
   syncManifestForRole();
   Pronounce.loadLocal();
   try { await DB.open(API.uid); } catch (e) { toast('Trình duyệt không cho lưu dữ liệu (chế độ ẩn danh?)', 6000); }
@@ -4825,13 +4902,18 @@ $('#lib-settings').onclick = async () => {
   if (!gotFreshCfg && cachedCfg) {
     toast('Đang đánh thức máy chủ giọng đọc ở chế độ nền...', 3500);
     cfgPromise.then(async () => {
+      if (IS_CONGCU) {
+        if (!API.token) await ensureCongCuGuest().catch(() => {});
+        if (API.role === 'user' && await Sync.pull()) Library.render();
+        return;
+      }
       if (CONFIG.password_required && !API.token) return showLogin();
       if (await Sync.pull()) Library.render();
     }).catch(() => {});
   }
   applyVoiceConfig();
 
-  // Nếu mở từ đường link chia sẻ chỉ-nghe (#share=docId.sig) -> vào thẳng bài đọc, không cần mật khẩu thư viện chính
+  // Nếu mở từ đường link chia sẻ chỉ-nghe 1 bài (#share=docId.sig) -> vào thẳng bài đọc
   const sh = location.hash.match(/^#share=([^.]+)\.([A-Za-z0-9_~-]+)$/);
   if (sh) {
     try {
@@ -4842,57 +4924,55 @@ $('#lib-settings').onclick = async () => {
     }
   }
 
-  // Nếu người khác mở từ đường link chia sẻ công cụ (#cong-cu) -> tự mở kho trống độc lập ngay lập tức, không hỏi mật khẩu của chủ kho!
-  if (/^#(cong-cu|tool|dung-rieng)\b/i.test(location.hash)) {
-    let activeOwner = false;
-    if (API.token && API.role === 'owner') {
+  // NHÁNH 1: ĐƯỜNG DẪN CHIA SẺ (/congcu) — Tách rời tuyệt đối 100% khỏi kho chủ sở hữu, kể cả trên cùng trình duyệt!
+  if (IS_CONGCU) {
+    if (!API.token) {
+      try {
+        if (!gotFreshCfg) {
+          toast('⏳ Đang mở công cụ nghe tài liệu riêng cho bạn (~vài giây)...', 6000);
+          await cfgPromise;
+        }
+        await ensureCongCuGuest();
+      } catch (e) {
+        toast('Đang kết nối công cụ: ' + (e.message || ''), 5000);
+      }
+    } else if (gotFreshCfg) {
       try {
         const me = await API.json('/api/me', { noAuthRedirect: true });
-        activeOwner = me?.role === 'owner';
-      } catch (_) { activeOwner = false; }
-    }
-    if (activeOwner) {
-      history.replaceState(null, '', location.pathname);
-      Stats.pull(); Pronounce.pull();
-      await Library.show();
-      ToolShare.open();
-      toast('🎁 Đây là link gửi công cụ — khi người khác mở sẽ vào kho trống độc lập 100%', 5200);
-      return;
-    }
-    // Nếu thiết bị người nhận đã có sẵn phiên guest từ lần trước -> mở kho sách tức thì (~0,02s) kể cả khi máy chủ đang thức dậy!
-    if (API.token && API.role === 'guest') {
-      history.replaceState(null, '', location.pathname);
-      await Library.show();
-      cfgPromise.then(() => API.json('/api/guest', { method: 'POST', noAuthRedirect: true }))
-        .then((r) => { if (r?.token && API.role === 'guest') { API.token = r.token; localStorage.setItem('nt_token', r.token); } })
-        .catch(() => {});
-      return;
-    }
-    try {
-      if (!gotFreshCfg) {
-        toast('⏳ Đang mở kho nghe tài liệu riêng cho bạn (~vài giây)...', 6000);
-        await cfgPromise;
+        if (!me || me.role === 'owner') {
+          await ensureCongCuGuest();
+        } else if (me.role === 'user' && me.uid !== API.uid) {
+          await setAuthSession({ token: API.token, uid: me.uid, role: 'user', name: me.name });
+        }
+      } catch (_) {
+        await ensureCongCuGuest().catch(() => {});
       }
-      const r = await API.json('/api/guest', { method: 'POST', noAuthRedirect: true });
-      await setAuthSession(r);
-      history.replaceState(null, '', location.pathname);
-      await Library.show();
-      toast('👋 Chào mừng bạn! Đây là kho nghe tài liệu riêng của bạn (trống & độc lập 100%)', 5200);
-      return;
-    } catch (e) {
-      toast('Đang kết nối công cụ: ' + (e.message || ''), 5000);
     }
+    const mCc = location.hash.match(/^#doc=(.+)$/);
+    if (mCc && DB.db) {
+      if (gotFreshCfg && API.role === 'user') { await Sync.pull(); Stats.pull(); await Library.render(); }
+      history.replaceState(null, '', '/congcu');
+      history.pushState({ doc: mCc[1] }, '', '/congcu#doc=' + mCc[1]);
+      return Reader.open(mCc[1]);
+    }
+    Stats.pull();
+    Pronounce.pull();
+    await Library.show();
+    return;
   }
 
+  // NHÁNH 2: ĐƯỜNG DẪN CHỦ KHO (/) — CHỈ mở kho tài liệu riêng của chủ sở hữu!
   if (CONFIG.password_required && !API.token) return showLogin();
   if (CONFIG.password_required && gotFreshCfg) {
-    // kiểm tra token còn hiệu lực & đồng bộ đúng vai trò kho dữ liệu
     try {
       const me = await API.json('/api/me', { noAuthRedirect: true });
-      if (me?.uid && (me.uid !== API.uid || me.role !== API.role)) {
-        await setAuthSession({ token: API.token, uid: me.uid, role: me.role, name: me.name });
+      if (!me || me.role !== 'owner') {
+        clearAuthSession();
+        return showLogin();
       }
-    } catch (e) { if (/đăng nhập/i.test(e.message)) return showLogin(); }
+    } catch (e) {
+      if (/đăng nhập/i.test(e.message)) { clearAuthSession(); return showLogin(); }
+    }
   }
   const m = location.hash.match(/^#doc=(.+)$/);
   if (m && DB.db) {
@@ -4911,5 +4991,5 @@ setInterval(() => {
 }, 210000);
 
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
